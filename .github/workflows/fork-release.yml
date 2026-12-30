@@ -1,0 +1,232 @@
+name: Fork Release
+
+# Self-contained release workflow for PrivatePasta/native-jelly.
+#
+# Builds a stable RELEASE=1 .ipk directly from the selected ref without bumping the upstream
+# 0.13.0 version files, modifying docs/release-notes/, or requiring SENTRY_AUTH_TOKEN /
+# telemetry variables (which are intentionally absent on this fork).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Fork release tag (e.g. v0.13.0-fork.1)'
+        type: string
+        required: true
+        default: 'v0.13.0-fork.1'
+      draft:
+        description: 'Create as a draft release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+
+    steps:
+      - name: Validate release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::tag must look like v0.13.0-fork.1, got '$TAG'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Refuse to overwrite an existing tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::tag '$TAG' already exists on origin — pick a new fork tag"
+            exit 1
+          fi
+
+      - name: Install pinned nightly Rust
+        run: |
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src
+          rustup run "$RUST_NIGHTLY" rustc --version
+        env:
+          RUST_NIGHTLY: nightly-2026-07-02
+
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          workspaces: rust-modules
+          key: armv7-build-std
+
+      - id: ndk
+        uses: ./.github/actions/webos-ndk
+
+      - name: Cache the bundled FFmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/nativejelly/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', '.github/actions/webos-ndk/action.yml') }}
+
+      - id: build
+        name: Build + package (stable, RELEASE=1, no telemetry)
+        env:
+          WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
+          RUST_NIGHTLY: nightly-2026-07-02
+          RELEASE: "1"
+          FLAVOR: stable
+          NJ_SENTRY_DSN: ""
+          NJ_POSTHOG_KEY: ""
+          NJ_SENTRY_DSN_DEV: ""
+          NJ_POSTHOG_KEY_DEV: ""
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)"
+          make ipk
+          grep -q -- '--no-default-features' pkg/.build-config \
+            || { echo "::error::RELEASE=1 did not take — pkg/.build-config says [$(cat pkg/.build-config)]"; exit 1; }
+          appid=$(make -s print-appid FLAVOR=stable)
+          ipk=$(ls "pkg/${appid}"_*_arm.ipk)
+          [ "$(printf '%s\n' "$ipk" | wc -l)" -eq 1 ] \
+            || { echo "::error::expected one stable .ipk, found: $(ls pkg/*.ipk 2>&1)"; exit 1; }
+          test -s pkg/ipk.sha256 \
+            || { echo "::error::pkg/ipk.sha256 is missing or empty"; exit 1; }
+          cp pkg/.build-config pkg/build-config.txt
+          sha=$(sha256sum "$ipk" | cut -d' ' -f1)
+          echo "ipk=$ipk" >> "$GITHUB_OUTPUT"
+          echo "ipk_name=$(basename "$ipk")" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "built $(basename "$ipk") sha256=$sha"
+
+      - name: Binary size budget
+        run: |
+          set -euo pipefail
+          staged=$(ls ipkroot/data/usr/palm/applications/*/nativejelly)
+          [ "$(printf '%s\n' "$staged" | wc -l)" -eq 1 ]
+          python3 ci/check-build-budgets.py --binary "$staged"
+
+      - name: ELF + packaging assertions
+        env:
+          WEBOS_SDK: ${{ steps.ndk.outputs.sdk-dir }}
+          REQUIRE_PACKAGE: "1"
+        run: |
+          ./ci/check-elf.sh
+          python3 ci/check-package.py
+
+      - name: webosbrew tooling
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          TAG=v20260731-e1bb0c0
+          declare -A SHA256=(
+            [fw-symbols]=639721a0c2248b13e5984930b53729cc201f022725954086aca35e2ccae515b5
+            [ipk-verify]=2868b4b2efc097939ab11117c9266d796f0326ee48c90f80070766814fb174d9
+            [gen-manifest]=46a023cdec6f5aa07316ef4a0548c30897b349c4843596c41c70a23f8d2792e9
+          )
+          for p in fw-symbols ipk-verify gen-manifest; do
+            file="webosbrew-toolbox-${p}_0.4.0-1_arm64.deb"
+            curl -fsSL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 5 -o "$file" "https://github.com/webosbrew/dev-toolbox-cli/releases/download/${TAG}/$file"
+            echo "${SHA256[$p]}  $file" | sha256sum -c -
+          done
+          sudo apt-get install -y ./webosbrew-toolbox-*.deb
+
+      - name: Compatibility check
+        run: |
+          set -euo pipefail
+          webosbrew-ipk-verify --details --format markdown \
+            --fw-releases '>=4.0' pkg/*.ipk | tee pkg/ipk-verify.md | tee -a "$GITHUB_STEP_SUMMARY"
+          ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/nativejelly | tee -a "$GITHUB_STEP_SUMMARY"
+          ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/nativejelly-storage | tee -a "$GITHUB_STEP_SUMMARY"
+          matrix=$(mktemp)
+          {
+            echo 'Bundled libraries (tools/fwcompat.py --shipped pkg):'
+            for lib in pkg/lib*-plx.so.*; do
+              case "$lib" in *.link.*) continue ;; esac
+              ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 --shipped pkg "$lib"
+            done
+          } > "$matrix"
+          { echo; cat "$matrix"; } >> pkg/ipk-verify.md
+          { echo; echo '```'; cat "$matrix"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate Homebrew Channel manifest
+        env:
+          IPK: ${{ steps.build.outputs.ipk }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          webosbrew-gen-manifest \
+            -p "$IPK" \
+            -i "https://raw.githubusercontent.com/${REPO}/main/pkg/icon160.png" \
+            -l "https://github.com/${REPO}" \
+            -r false \
+            -o pkg/com.sostk.nativejelly.manifest.json
+          want=$(python3 -c "import json;print(json.load(open('pkg/com.sostk.nativejelly.manifest.json'))['ipkHash']['sha256'])")
+          have=$(sha256sum "$IPK" | cut -d' ' -f1)
+          [ "$want" = "$have" ] || { echo "::error::manifest sha256 $want != artifact $have"; exit 1; }
+          cat pkg/com.sostk.nativejelly.manifest.json
+
+      - name: Copy LGPL corresponding source for bundled FFmpeg
+        run: |
+          set -euo pipefail
+          tarball=$(ls vendor/ffmpeg-build/ffmpeg-*.tar.xz)
+          cp "$tarball" pkg/
+          cp ci/build-ffmpeg.sh pkg/
+
+      - name: Write release notes
+        env:
+          TAG: ${{ inputs.tag }}
+          IPK_NAME: ${{ steps.build.outputs.ipk_name }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Fork release built from [\`${REPO}\`](https://github.com/${REPO}) on top of upstream [sostk/native-jelly](https://github.com/sostk/native-jelly) v0.13.0. Built as a stable release (\`RELEASE=1 FLAVOR=stable\`) with telemetry disabled.
+
+          ## What's new
+
+          - **On-TV DTS / DTS-HD MA conversion to Dolby Digital (AC-3):** On LG webOS TVs that cannot natively decode DTS (or where firmware disables it) and when using TV speakers, the app decodes the DTS core on the TV with bundled FFmpeg and re-encodes it to AC-3 (5.1 at 640 kb/s with 7.1 folded to 5.1, stereo at 256 kb/s, mono at 192 kb/s) instead of transcoding on the Jellyfin server. Native DTS decoding and AV receiver passthrough keep priority when available.
+          - **Persistent poster cache on unrooted Developer Mode TVs:** Uses \`/media/developer/temp/<app-id>-imgcache\` (private \`0700\` directory on writable \`ext4\`) when \`/media/developer\` is not writable (\`0775 root:root\`) and \`/media/internal\` is read-only. Posters survive cold restarts and TV reboots instead of being re-downloaded on every launch.
+
+          ## Install
+
+          Download \`${IPK_NAME}\` below and install it with Developer Mode / [dev-manager-desktop](https://github.com/webosbrew/dev-manager-desktop) or the Homebrew Channel using the steps in [Install](https://github.com/${REPO}/blob/${TAG}/docs/install-and-verify.md).
+
+          Note: This package uses the stable app ID (\`com.sostk.nativejelly\`), so it installs over an existing upstream Native Jelly installation.
+
+          ## Verification
+
+          - **SHA-256 (\`${IPK_NAME}\`):** \`${SHA256}\`
+          - Checksum file: \`ipk.sha256\` (verify alongside the \`.ipk\` with \`sha256sum -c ipk.sha256\` or \`shasum -a 256 -c ipk.sha256\`)
+          - Static compatibility report: \`ipk-verify.md\`
+          - Build configuration stamp: \`build-config.txt\`
+          - Bundled FFmpeg LGPL corresponding source: \`ffmpeg-*.tar.xz\` and \`build-ffmpeg.sh\`
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "${{ inputs.tag }} — On-TV DTS conversion and persistent Dev Mode poster cache"
+          body_path: release-notes.md
+          append_body: false
+          draft: ${{ inputs.draft }}
+          prerelease: false
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            pkg/*.ipk
+            pkg/*.manifest.json
+            pkg/ipk.sha256
+            pkg/ffmpeg-*.tar.xz
+            pkg/build-ffmpeg.sh
+            pkg/build-config.txt
+            pkg/ipk-verify.md
