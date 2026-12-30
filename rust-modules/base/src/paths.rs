@@ -1063,9 +1063,9 @@ mod tests {
     fn image_cache_candidates_include_devmode_temp_after_media_developer() {
         let id = super::app_id();
         let c = super::image_cache_candidates();
-        let dev = c.iter().position(|p| p == &PathBuf::from(format!("/media/developer/{id}-imgcache")));
-        let temp = c.iter().position(|p| p == &PathBuf::from(format!("/media/developer/temp/{id}-imgcache")));
-        let internal = c.iter().position(|p| p == &PathBuf::from(format!("/media/internal/.{id}-imgcache")));
+        let dev = c.iter().position(|p| p == &std::path::PathBuf::from(format!("/media/developer/{id}-imgcache")));
+        let temp = c.iter().position(|p| p == &std::path::PathBuf::from(format!("/media/developer/temp/{id}-imgcache")));
+        let internal = c.iter().position(|p| p == &std::path::PathBuf::from(format!("/media/internal/.{id}-imgcache")));
         let (Some(dev), Some(temp), Some(internal)) = (dev, temp, internal) else {
             panic!("missing expected image cache candidate in {c:?}");
         };
