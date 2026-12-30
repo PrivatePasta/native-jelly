@@ -13,6 +13,26 @@ interface and architecture are his work; see [credits](docs/credits.md).
 [Latest release](https://github.com/sostk/native-jelly/releases/latest) ·
 [Troubleshooting](docs/troubleshooting.md) · [Support on Ko-fi](https://ko-fi.com/swastikpoudel)
 
+## Changes in this fork
+
+This fork ([PrivatePasta/native-jelly](https://github.com/PrivatePasta/native-jelly)) builds on
+[sostk/native-jelly](https://github.com/sostk/native-jelly) with two additions:
+
+- **On-TV DTS / DTS-HD MA conversion to Dolby Digital (AC-3):** On LG webOS TVs that cannot
+  natively decode DTS (or where firmware disables it) and when using TV speakers, the app decodes
+  the DTS core on the TV with bundled FFmpeg and re-encodes it to AC-3 (5.1 at 640 kb/s with 7.1
+  folded to 5.1, stereo at 256 kb/s, mono at 192 kb/s) instead of transcoding on the Jellyfin
+  server. Native DTS decoding and AV receiver passthrough keep priority when available.
+- **Persistent poster cache on unrooted Developer Mode TVs:** Uses
+  `/media/developer/temp/<app-id>-imgcache` (private `0700` directory on writable `ext4`) when
+  `/media/developer` is not writable (`0775 root:root`) and `/media/internal` is read-only.
+  Posters survive cold restarts and TV reboots instead of being re-downloaded on every launch.
+
+**Downloads:** Grab the `.ipk` from the
+[PrivatePasta/native-jelly Releases page](https://github.com/PrivatePasta/native-jelly/releases)
+([latest release](https://github.com/PrivatePasta/native-jelly/releases/latest)), then install it
+using the same Developer Mode / Homebrew Channel steps in [Install](docs/install-and-verify.md).
+
 ## Features
 
 - Sign in to your Jellyfin server; several users on one TV, each with their own picture
@@ -23,7 +43,8 @@ interface and architecture are his work; see [credits](docs/credits.md).
   playback. Resuming a movie skips the intros. Cinema Mode is off by default.
 - Lists and details arrive compressed from your server; video, images and subtitles are not
   affected. **Settings → Compress library data** is on by default and can be turned off.
-- Audio the TV cannot decode (TrueHD, FLAC, LPCM) converted to Dolby Digital on the TV
+- Audio the TV cannot decode (TrueHD, FLAC, LPCM, and DTS/DTS-HD MA core on sets without native
+  DTS decoding) converted to Dolby Digital on the TV
 - DTS and Dolby TrueHD sent unchanged to an AV receiver or soundbar —
   [lossless audio](docs/lossless-audio.md)
 - Dolby Vision, HDR10, audio and subtitle track choice, styled subtitles, scrub previews, Up Next
