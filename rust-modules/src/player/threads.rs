@@ -21,8 +21,12 @@ pub(crate) fn load_thread(
     route_start: Option<crate::route::RouteStartAttempt>,
 ) {
     super::log("SMP: calling Load (uid=NULL)");
+    let load_t0 = std::time::Instant::now();
     let ok = unsafe { super::sink().load(payload.0, native_epoch) };
-    super::log(&format!("SMP: Load returned ok={ok}"));
+    super::log(&format!(
+        "SMP: Load returned ok={ok} took={}ms",
+        load_t0.elapsed().as_millis()
+    ));
     // `/tmp/nativejelly-holdload[=ms]`: on demand, hold the flip below so issue #74 D.1's budget
     // (the pump's "deferring" line, then, past `NATIVE_LOAD_BUDGET`, the failure read-out) is
     // observable on a real television without a set that hangs here for real. Read AFTER

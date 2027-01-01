@@ -556,8 +556,17 @@ fn scrub_authority(s: &str) -> String {
             rest = &rest[after..];
             continue;
         }
+        let before = &rest[..at];
+        let scheme_start = before
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-' && c != '.')
+            .map_or(0, |i| i + 1);
+        let is_luna = before[scheme_start..].eq_ignore_ascii_case("luna");
         out.push_str(&rest[..after]);
-        out.push_str("<host>");
+        if is_luna {
+            out.push_str(&rest[after..after + host_len]);
+        } else {
+            out.push_str("<host>");
+        }
         rest = &rest[after + host_len..];
     }
     out.push_str(rest);
@@ -648,6 +657,26 @@ mod tests {
         let out = kept("GET /login?password=hunter2&user=x ok");
         assert!(!out.contains("hunter2"));
         assert!(out.contains("user=x") && out.ends_with(" ok"));
+    }
+
+    #[test]
+    fn luna_service_uris_keep_their_bus_name_while_other_schemes_redact() {
+        assert_eq!(
+            kept("volume: luna://com.webos.audio/getVolume refused"),
+            "volume: luna://com.webos.audio/getVolume refused"
+        );
+        assert_eq!(
+            kept("volume: LUNA://com.webos.audio/getVolume refused"),
+            "volume: LUNA://com.webos.audio/getVolume refused"
+        );
+        assert_eq!(
+            kept("bad: xluna://secret.example/x"),
+            "bad: xluna://<host>/x"
+        );
+        assert_eq!(
+            kept("GET https://media.example.com/a/b"),
+            "GET https://<host>/a/b"
+        );
         assert!(!kept("?access_token=AAA&b=1").contains("AAA"));
     }
 

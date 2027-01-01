@@ -2453,6 +2453,146 @@ struct AvioState {
     bounce_pos: usize,
     /// Reopens spent at one offset, shared across libavformat's read retries.
     heal: HealBudget,
+    /// Cached EOF tail bytes (e.g. MKV Cues / MP4 moov) prefetched off-thread after open.
+    tail: TailState,
+}
+
+#[derive(Default)]
+struct TailState {
+    cache: Option<TailCache>,
+    prefetch: Option<TailPrefetch>,
+    active: bool,
+    hit_logged: bool,
+}
+
+/// Bounded tail-range cache prefetched after open for sized HTTPS direct-play streams so the
+/// first seek's MKV Cues read and late EOF probes hit RAM instead of extra HTTP round-trips.
+const TAIL_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const TAIL_CACHE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct TailCache {
+    start: i64,
+    data: Vec<u8>,
+}
+
+impl TailCache {
+    fn end(&self) -> i64 {
+        self.start + self.data.len() as i64
+    }
+
+    fn covers(&self, off: i64) -> bool {
+        off >= self.start && off <= self.end()
+    }
+
+    fn copy_from(&self, off: i64, dst: &mut [u8]) -> usize {
+        if off < self.start || off >= self.end() || dst.is_empty() {
+            return 0;
+        }
+        let pos = (off - self.start) as usize;
+        let n = (self.data.len() - pos).min(dst.len());
+        dst[..n].copy_from_slice(&self.data[pos..pos + n]);
+        n
+    }
+}
+
+struct TailCancelCheckpoint {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl nj_base::checkpoint::Checkpoint for TailCancelCheckpoint {
+    fn check(&mut self) -> nj_base::checkpoint::Flow {
+        if self.cancel.load(Ordering::Acquire) {
+            nj_base::checkpoint::Flow::Stop
+        } else {
+            nj_base::checkpoint::Flow::Continue {
+                next_check: Some(std::time::Instant::now() + std::time::Duration::from_millis(100)),
+            }
+        }
+    }
+}
+
+struct TailPrefetch {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: Option<std::sync::mpsc::Receiver<TailCache>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TailPrefetch {
+    fn spawn(url: String, size: i64) -> Option<Self> {
+        let len = TAIL_CACHE_MAX_BYTES as i64;
+        if size <= len {
+            return None;
+        }
+        let start = size - len;
+        let end = size - 1;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = std::sync::Arc::clone(&cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = nj_base::task::spawn("tail-prefetch", move || {
+            let t0 = std::time::Instant::now();
+            let mut ck = TailCancelCheckpoint {
+                cancel: cancel_worker,
+            };
+            match crate::curlio::fetch_tail_range(&url, start, end, size, TAIL_CACHE_TIMEOUT, &mut ck)
+            {
+                Ok(data) => {
+                    crate::player::log(&format!(
+                        "ff: tail cache ready bytes={} range={start}-{end} took={}ms",
+                        data.len(),
+                        t0.elapsed().as_millis()
+                    ));
+                    let _ = tx.send(TailCache { start, data });
+                }
+                Err(crate::curlio::OpenErr::Aborted) => {}
+                Err(e) => {
+                    crate::player::log(&format!(
+                        "ff: tail cache skipped ({e:?}) after {}ms",
+                        t0.elapsed().as_millis()
+                    ));
+                }
+            }
+        })?;
+        Some(Self {
+            cancel,
+            rx: Some(rx),
+            handle: Some(handle),
+        })
+    }
+
+    fn poll(&mut self) -> Option<TailCache> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(cache) => {
+                self.rx = None;
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                Some(cache)
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for TailPrefetch {
+    fn drop(&mut self) {
+        self.cancel();
+        self.rx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2553,6 +2693,36 @@ impl AvioState {
 
     fn bounce_remaining(&self) -> bool {
         self.bounce_pos < self.bounce.len()
+    }
+
+    fn poll_tail_cache(&mut self) {
+        if self.tail.cache.is_some() {
+            return;
+        }
+        let Some(pf) = self.tail.prefetch.as_mut() else {
+            return;
+        };
+        if let Some(cache) = pf.poll() {
+            self.tail.cache = Some(cache);
+            self.tail.prefetch = None;
+        }
+    }
+
+    fn start_tail_prefetch(&mut self, url: &str) {
+        if self.acquisition.is_some()
+            || self.tail.cache.is_some()
+            || self.tail.prefetch.is_some()
+            || !matches!(&self.src, Src::Curl(_))
+        {
+            return;
+        }
+        self.tail.prefetch = TailPrefetch::spawn(url.to_string(), self.size);
+    }
+
+    fn cancel_tail_prefetch(&self) {
+        if let Some(pf) = &self.tail.prefetch {
+            pf.cancel();
+        }
     }
 
     /// **Credit the acquisition with every body byte already RECEIVED**, not merely read: what
@@ -2786,9 +2956,24 @@ extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
             // interrupt the read — the demux thread services it itself between two av_read_frame
             // calls (see the read loop), so there is nothing to unblock and nothing to race.
             if crate::aq::aq_is_aborted(s.aq) {
+                s.cancel_tail_prefetch();
                 s.latch_abort();
                 s.clear_bounce();
                 return AVERROR_EOF;
+            }
+            if s.tail.active {
+                if let Some(tc) = &s.tail.cache {
+                    let copied = tc.copy_from(
+                        s.off,
+                        std::slice::from_raw_parts_mut(dst, n.max(0) as usize),
+                    );
+                    if copied == 0 {
+                        return AVERROR_EOF;
+                    }
+                    s.off += copied as i64;
+                    return copied as c_int;
+                }
+                s.tail.active = false;
             }
             let bounced = s.take_bounce(std::slice::from_raw_parts_mut(dst, n.max(0) as usize));
             if bounced > 0 {
@@ -3010,6 +3195,7 @@ extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
         // Placed AFTER the AVSEEK_SIZE branch on purpose: a size query is a field read, not I/O,
         // and answering it during teardown costs nothing.
         if crate::aq::aq_is_aborted(s.aq) {
+            s.cancel_tail_prefetch();
             s.latch_abort();
             s.clear_bounce();
             return -1;
@@ -3024,9 +3210,27 @@ extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
         if target < 0 {
             return -1;
         }
+        s.poll_tail_cache();
+        if let Some(tc) = &s.tail.cache {
+            if tc.covers(target) {
+                s.tail.active = true;
+                s.off = target;
+                s.io_failed = false;
+                if !s.tail.hit_logged {
+                    s.tail.hit_logged = true;
+                    crate::player::log(&format!(
+                        "ff: tail cache hit target={target} (eof-{}B)",
+                        tc.end() - target
+                    ));
+                }
+                return target;
+            }
+        }
+        s.tail.active = false;
         let aq = s.aq;
         let sized = s.size > 0;
         let mut hopped_to_tls = None;
+        let seek_cb_t0 = std::time::Instant::now();
         let ok = match &mut s.src {
             // Redirects are followed here too (`stream::redirect`), and the effective target is
             // written back so the NEXT seek starts from it rather than replaying the chain. A hop
@@ -3107,7 +3311,18 @@ extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             s.src = Src::Curl(cs);
         }
         if !ok {
+            crate::player::log(&format!(
+                "ff: seek_cb failed target={target} took={}ms",
+                seek_cb_t0.elapsed().as_millis()
+            ));
             return -1;
+        }
+        let seek_cb_ms = seek_cb_t0.elapsed().as_millis();
+        SHARED.seek_progress_seq.fetch_add(1, Ordering::Relaxed);
+        if seek_cb_ms >= 250 {
+            crate::player::log(&format!(
+                "ff: seek_cb target={target} took={seek_cb_ms}ms"
+            ));
         }
         s.off = target;
         // This may be libavformat healing a failed read. A source validated at the requested byte
@@ -5044,6 +5259,7 @@ unsafe fn hls_input(
             bounce: Vec::new(),
             bounce_pos: 0,
             heal: HealBudget::default(),
+            tail: TailState::default(),
         }),
         avio: std::ptr::null_mut(),
         fmt: std::ptr::null_mut(),
@@ -9461,6 +9677,7 @@ pub(crate) fn demux(
                     bounce: Vec::new(),
                     bounce_pos: 0,
                     heal: HealBudget::default(),
+                    tail: TailState::default(),
                 });
                 let buf = av_malloc(65536) as *mut u8;
                 if buf.is_null() {
@@ -9496,18 +9713,31 @@ pub(crate) fn demux(
                         av_opt_set(fmt as *mut c_void, key.as_ptr(), value.as_ptr(), 0);
                     }
                 }
+                crate::player::log("ff: entering avformat_open_input");
+                let open_t0 = std::time::Instant::now();
                 let r = avformat_open_input(
                     &mut fmt,
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 );
+                crate::player::log(&format!(
+                    "ff: avformat_open_input r={r} took={}ms",
+                    open_t0.elapsed().as_millis()
+                ));
                 if r < 0 || fmt.is_null() {
                     crate::player::log(&open_input_failure_note(r, crate::aq::aq_is_aborted(aq_p)));
                     free_avio(avio);
                     break;
                 }
-                if avformat_find_stream_info(fmt, std::ptr::null_mut()) < 0 {
+                crate::player::log("ff: entering avformat_find_stream_info");
+                let probe_t0 = std::time::Instant::now();
+                let probe_r = avformat_find_stream_info(fmt, std::ptr::null_mut());
+                crate::player::log(&format!(
+                    "ff: avformat_find_stream_info r={probe_r} took={}ms",
+                    probe_t0.elapsed().as_millis()
+                ));
+                if probe_r < 0 {
                     crate::player::log("ff: find_stream_info failed");
                     avformat_close_input(&mut fmt);
                     free_avio(avio);
@@ -9901,7 +10131,13 @@ pub(crate) fn demux(
                 // Restarted (and the lane's grant withdrawn) by every seek and at loop exit.
                 let mut headroom = PreAudioHeadroom::default();
                 let mut adts_clock = AdtsClock::default();
+                // (seek_started, target_ns, logged_first_video, logged_first_audio)
+                let mut seek_trace: Option<(std::time::Instant, i64, bool, bool)> = None;
+                let mut seek_video_pending = false;
                 SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
+                if origin.is_tls() && !crate::aq::aq_is_aborted(aq_p) {
+                    state.start_tail_prefetch(&url);
+                }
                 // INNER read loop
                 loop {
                     // Direct-play seek (and the armed resume, which is just a seek published before
@@ -9951,11 +10187,23 @@ pub(crate) fn demux(
                         let ts = av_rescale_q(seek_ns, NS_TB, stream_time_base(vst));
                         // Fence completed renders from the old position before new packets arrive.
                         crate::player::ass_source::seek(ass_generation);
-                        let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
                         crate::player::log(&format!(
-                            "ff: seek {}s rv={sr}",
+                            "ff: entering av_seek_frame {}s",
                             seek_ns / 1_000_000_000
                         ));
+                        let seek_t0 = std::time::Instant::now();
+                        SHARED.seek_progress_seq.fetch_add(1, Ordering::Relaxed);
+                        let sr = av_seek_frame(fmt, vi, ts, AVSEEK_FLAG_BACKWARD);
+                        if sr >= 0 {
+                            SHARED.seek_progress_seq.fetch_add(1, Ordering::Relaxed);
+                            seek_video_pending = true;
+                        }
+                        crate::player::log(&format!(
+                            "ff: seek {}s rv={sr} took={}ms",
+                            seek_ns / 1_000_000_000,
+                            seek_t0.elapsed().as_millis()
+                        ));
+                        seek_trace = Some((seek_t0, seek_ns, false, false));
                         headroom.restart(aq_p);
                         SHARED.first_audio_pts.store(i64::MIN, Ordering::Release);
                         if let Some(conv) = converter.as_mut() {
@@ -9966,7 +10214,14 @@ pub(crate) fn demux(
                         adts_clock.reset();
                         crate::player::es_carrier::clear();
                     }
+                    let read_t0 = std::time::Instant::now();
                     let r = av_read_frame(fmt, pkt);
+                    let read_ms = read_t0.elapsed().as_millis();
+                    if read_ms >= 1000 {
+                        crate::player::log(&format!(
+                            "ff: slow av_read_frame took={read_ms}ms r={r}"
+                        ));
+                    }
                     if frame_read_failed(&mut state, r) {
                         // Genuine end of stream, teardown, or an unrecovered I/O error published by
                         // `frame_read_failed`. NOT an app seek — that is serviced at the top of this
@@ -10010,6 +10265,27 @@ pub(crate) fn demux(
                             )
                         };
                         let pts = pts_ns(pkt, vst);
+                        if seek_video_pending {
+                            seek_video_pending = false;
+                            SHARED.seek_progress_seq.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let mut clear_seek_trace = false;
+                        if let Some((t0, target_ns, seen_v, seen_a)) = seek_trace.as_mut() {
+                            if !*seen_v {
+                                *seen_v = true;
+                                crate::player::log(&format!(
+                                    "ff: post-seek first video key={} target={}ms pts={}ms after={}ms",
+                                    kf.label(),
+                                    *target_ns / 1_000_000,
+                                    pts / 1_000_000,
+                                    t0.elapsed().as_millis()
+                                ));
+                                clear_seek_trace = *seen_a;
+                            }
+                        }
+                        if clear_seek_trace {
+                            seek_trace = None;
+                        }
                         if DIAG_FIRST.swap(false, Ordering::Relaxed) {
                             let n = aubuf.len().min(40);
                             let head: String = aubuf[..n]
@@ -10099,6 +10375,22 @@ pub(crate) fn demux(
                         // The access units this packet becomes, each with its content time: one
                         // reframed or verbatim packet for audio the pipeline decodes, or the AC-3
                         // frames the converter finished (none while it fills a frame).
+                        let mut clear_seek_trace = false;
+                        if let Some((t0, target_ns, seen_v, seen_a)) = seek_trace.as_mut() {
+                            if !*seen_a {
+                                *seen_a = true;
+                                crate::player::log(&format!(
+                                    "ff: post-seek first audio target={}ms pts={}ms after={}ms",
+                                    *target_ns / 1_000_000,
+                                    pts / 1_000_000,
+                                    t0.elapsed().as_millis()
+                                ));
+                                clear_seek_trace = *seen_v;
+                            }
+                        }
+                        if clear_seek_trace {
+                            seek_trace = None;
+                        }
                         let mut converted: Vec<(i64, Vec<u8>)> = Vec::new();
                         let framed: Option<Vec<u8>> = if let Some(conv) = converter.as_mut() {
                             if let Err(why) = conv.push(pkt, pts_ns_opt(pkt, ast), &mut converted) {
@@ -10640,6 +10932,48 @@ mod body_heal_tests;
 #[cfg(test)]
 #[path = "ff_late_audio_tests.rs"]
 mod late_audio_tests;
+#[cfg(test)]
+mod tail_cache_tests {
+    use super::{TailCache, TailCancelCheckpoint};
+    use nj_base::checkpoint::{Checkpoint, Flow};
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    #[test]
+    fn covers_and_copies_exact_tail_slices_until_eof() {
+        let tc = TailCache {
+            start: 100,
+            data: b"abcdefgh".to_vec(),
+        };
+        assert!(!tc.covers(99));
+        assert!(tc.covers(100));
+        assert!(tc.covers(107));
+        assert!(tc.covers(108));
+        assert!(!tc.covers(109));
+
+        let mut buf = [0u8; 4];
+        assert_eq!(tc.copy_from(102, &mut buf), 4);
+        assert_eq!(&buf, b"cdef");
+        assert_eq!(tc.copy_from(106, &mut buf), 2);
+        assert_eq!(&buf[..2], b"gh");
+        assert_eq!(tc.copy_from(108, &mut buf), 0);
+        assert_eq!(tc.copy_from(99, &mut buf), 0);
+    }
+
+    #[test]
+    fn cancel_checkpoint_stops_when_flagged() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut ck = TailCancelCheckpoint {
+            cancel: Arc::clone(&flag),
+        };
+        assert!(matches!(
+            ck.check(),
+            Flow::Continue { next_check: Some(_) }
+        ));
+        flag.store(true, Ordering::Release);
+        assert_eq!(ck.check(), Flow::Stop);
+    }
+}
+
 #[cfg(test)]
 #[path = "ff_live_tests.rs"]
 mod live_tests;

@@ -568,6 +568,10 @@ pub(crate) struct Shared {
     // the in-place seek's target content-ns, for the feed's rebase guard (drop stale drifted
     // keyframes). Distinct from seek_to_ns, which the demuxer consumes as it seeks. -1 = none.
     pub seek_target_ns: AtomicI64,
+    // Monotonic counter bumped by the demux thread whenever an in-place seek makes forward
+    // progress (`av_seek_frame` enter/success, `seek_cb` byte-range hop, first post-seek video
+    // packet), so the pump's stuck watchdog measures silence rather than total seek duration.
+    pub seek_progress_seq: AtomicU32,
     // UI loading state: true from a seek request until playback resumes at the new position (prime→
     // Play). The HUD shows a spinner + freezes the playhead at `seek_display_ns` so it doesn't
     // wobble through the seek/rebase. -1 display = not loading.
@@ -971,6 +975,7 @@ impl Shared {
             offset_rebase: AtomicBool::new(false),
             seek_to_ns: AtomicI64::new(-1),
             seek_target_ns: AtomicI64::new(-1),
+            seek_progress_seq: AtomicU32::new(0),
             seeking: AtomicBool::new(false),
             seek_display_ns: AtomicI64::new(-1),
             desired_audio_idx: AtomicI32::new(-1),
@@ -1648,6 +1653,7 @@ impl Shared {
         self.offset_rebase.store(false, Ordering::Relaxed);
         self.seek_to_ns.store(-1, Ordering::Relaxed);
         self.seek_target_ns.store(-1, Ordering::Relaxed);
+        self.seek_progress_seq.store(0, Ordering::Relaxed);
         self.seeking.store(false, Ordering::Relaxed);
         self.seek_display_ns.store(-1, Ordering::Relaxed);
         // NB: desired_audio_idx is NOT reset here — it persists across seeks/reloads so a

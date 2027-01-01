@@ -607,6 +607,87 @@ pub fn image_cache_candidates() -> Vec<PathBuf> {
     v
 }
 
+pub const PLAYBACK_LOG_NAME: &str = "last-playback.log";
+pub const PLAYBACK_LOG_PREV_NAME: &str = "prev-playback.log";
+
+/// Candidate paths for the per-title playback log (`eventlog::playback_log_start`), best first.
+/// `/media/developer/log` is writable persistent `ext4` on unrooted Dev Mode TVs and directly
+/// readable in webOS Dev Manager; `/media/developer/temp` is the persistent fallback; the runtime
+/// dir (`/tmp/<app-id>`) is last. Steerable host simulators stay inside their own runtime dir
+/// first so concurrent runs never collide.
+pub fn playback_log_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if ENV_STEERABLE {
+        v.push(in_runtime_dir(PLAYBACK_LOG_NAME));
+    }
+    let id = app_id();
+    v.extend([
+        PathBuf::from(format!("/media/developer/log/{id}-{PLAYBACK_LOG_NAME}")),
+        PathBuf::from(format!("/media/developer/temp/{id}-{PLAYBACK_LOG_NAME}")),
+    ]);
+    if !ENV_STEERABLE {
+        v.push(in_runtime_dir(PLAYBACK_LOG_NAME));
+    }
+    v
+}
+
+/// Sibling path holding the previous title's log for a `playback_log_candidates()` entry.
+pub fn playback_log_prev_path(current: &std::path::Path) -> PathBuf {
+    let file = match current.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.replace(PLAYBACK_LOG_NAME, PLAYBACK_LOG_PREV_NAME),
+        None => PLAYBACK_LOG_PREV_NAME.to_string(),
+    };
+    current.with_file_name(file)
+}
+
+/// All candidate current and previous playback log paths (for the privacy erasure sweep).
+pub fn playback_log_all_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for cur in playback_log_candidates() {
+        let prev = playback_log_prev_path(&cur);
+        v.push(cur);
+        v.push(prev);
+    }
+    v
+}
+
+pub const EVENTS_MIRROR_NAME: &str = "events.log";
+pub const EVENTS_MIRROR_PREV_NAME: &str = "events.prev.log";
+
+/// Candidate persistent paths mirroring `nativejelly-events.log` so unrooted Dev Mode users can
+/// read boot, `/PlaybackInfo`, and pre-Load refusal lines in webOS Dev Manager. Empty when
+/// `ENV_STEERABLE` because simulators already read their own `runtime_dir()` event log directly.
+pub fn events_mirror_candidates() -> Vec<PathBuf> {
+    if ENV_STEERABLE {
+        return Vec::new();
+    }
+    let id = app_id();
+    vec![
+        PathBuf::from(format!("/media/developer/log/{id}-{EVENTS_MIRROR_NAME}")),
+        PathBuf::from(format!("/media/developer/temp/{id}-{EVENTS_MIRROR_NAME}")),
+    ]
+}
+
+/// Sibling rotated file for an `events_mirror_candidates()` entry.
+pub fn events_mirror_prev_path(current: &std::path::Path) -> PathBuf {
+    let file = match current.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.replace(EVENTS_MIRROR_NAME, EVENTS_MIRROR_PREV_NAME),
+        None => EVENTS_MIRROR_PREV_NAME.to_string(),
+    };
+    current.with_file_name(file)
+}
+
+/// All candidate current and rotated mirrored event log paths (for the privacy erasure sweep).
+pub fn events_mirror_all_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for cur in events_mirror_candidates() {
+        let prev = events_mirror_prev_path(&cur);
+        v.push(cur);
+        v.push(prev);
+    }
+    v
+}
+
 /// The spool, beside the decision that authorised it.
 ///
 /// **Same directories, same search order, different file** — and not merged into
@@ -718,6 +799,57 @@ pub fn obsolete_last_place_candidates() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn events_mirror_candidates_skip_steerable_and_prefer_log_then_temp() {
+        let c = super::events_mirror_candidates();
+        if super::ENV_STEERABLE {
+            assert!(c.is_empty(), "steerable builds must not mirror outside runtime_dir: {c:?}");
+            return;
+        }
+        let id = super::app_id();
+        assert_eq!(
+            c,
+            vec![
+                std::path::PathBuf::from(format!("/media/developer/log/{id}-{}", super::EVENTS_MIRROR_NAME)),
+                std::path::PathBuf::from(format!("/media/developer/temp/{id}-{}", super::EVENTS_MIRROR_NAME)),
+            ]
+        );
+        assert_eq!(
+            super::events_mirror_prev_path(&c[0]),
+            std::path::PathBuf::from(format!("/media/developer/log/{id}-{}", super::EVENTS_MIRROR_PREV_NAME))
+        );
+    }
+
+    #[test]
+    fn playback_log_candidates_prefer_devmode_log_then_temp() {
+        let id = super::app_id();
+        let c = super::playback_log_candidates();
+        let log = c.iter().position(|p| {
+            p == &std::path::PathBuf::from(format!(
+                "/media/developer/log/{id}-{}",
+                super::PLAYBACK_LOG_NAME
+            ))
+        });
+        let temp = c.iter().position(|p| {
+            p == &std::path::PathBuf::from(format!(
+                "/media/developer/temp/{id}-{}",
+                super::PLAYBACK_LOG_NAME
+            ))
+        });
+        let (Some(log), Some(temp)) = (log, temp) else {
+            panic!("missing expected playback log candidate in {c:?}");
+        };
+        assert!(log < temp, "unexpected order: {c:?}");
+        let prev = super::playback_log_prev_path(&c[log]);
+        assert_eq!(
+            prev,
+            std::path::PathBuf::from(format!(
+                "/media/developer/log/{id}-{}",
+                super::PLAYBACK_LOG_PREV_NAME
+            ))
+        );
+    }
+
     #[test]
     fn c_boot_log_sinks_are_in_the_shared_runtime_catalog() {
         let source = include_str!("../../../src/main.c");

@@ -130,6 +130,347 @@ pub fn log(m: &str) {
     if let Ok(mut f) = open_private_log_append(&p) {
         let _ = write_log_line(&mut f, &line);
     }
+    events_mirror().append(&line);
+    playback_log().mirror(&line);
+}
+
+/// Maximum bytes per mirrored `events.log` file before rotating to `events.prev.log`.
+const EVENTS_MIRROR_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+struct EventsMirrorState {
+    path: std::path::PathBuf,
+    bytes_written: u64,
+}
+
+struct EventsMirror {
+    candidates: Vec<std::path::PathBuf>,
+    max_bytes: u64,
+    state: std::sync::Mutex<Option<EventsMirrorState>>,
+}
+
+impl EventsMirror {
+    fn new(candidates: Vec<std::path::PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            candidates,
+            max_bytes,
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn select_or_rotate(candidates: &[std::path::PathBuf], max_bytes: u64) -> Option<(std::fs::File, std::path::PathBuf, u64)> {
+        let euid = unsafe { libc::geteuid() };
+        for cur in candidates {
+            let Some(parent) = cur.parent() else { continue };
+            if !parent.is_dir() {
+                continue;
+            }
+            let prev = crate::paths::events_mirror_prev_path(cur);
+            let Ok(cur_exists) = is_safe_existing_file(cur, euid) else { continue };
+            if is_safe_existing_file(&prev, euid).is_err() {
+                continue;
+            }
+            let mut size = if cur_exists {
+                std::fs::symlink_metadata(cur).map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            let truncate = if cur_exists && size >= max_bytes {
+                let _ = std::fs::rename(cur, &prev);
+                size = 0;
+                true
+            } else {
+                false
+            };
+            if let Ok(file) = open_readable_log(cur, truncate) {
+                return Some((file, cur.clone(), size));
+            }
+        }
+        None
+    }
+
+    fn append(&self, scrubbed_line: &str) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        let needed = (scrubbed_line.len() as u64).saturating_add(1);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let euid = unsafe { libc::geteuid() };
+        let need_rotate = guard.as_ref().is_some_and(|st| st.bytes_written.saturating_add(needed) > self.max_bytes);
+        if need_rotate {
+            if let Some(st) = guard.take() {
+                let prev = crate::paths::events_mirror_prev_path(&st.path);
+                if is_safe_existing_file(&st.path, euid) == Ok(true) && is_safe_existing_file(&prev, euid).is_ok() {
+                    let _ = std::fs::rename(&st.path, &prev);
+                }
+            }
+        }
+        if let Some(st) = guard.as_mut() {
+            if let Ok(mut f) = open_readable_log(&st.path, false) {
+                if write_log_line(&mut f, scrubbed_line).is_ok() {
+                    st.bytes_written = st.bytes_written.saturating_add(needed);
+                    return;
+                }
+            }
+            *guard = None;
+        }
+        if let Some((mut f, path, size)) = Self::select_or_rotate(&self.candidates, self.max_bytes) {
+            if write_log_line(&mut f, scrubbed_line).is_ok() {
+                *guard = Some(EventsMirrorState {
+                    path,
+                    bytes_written: size.saturating_add(needed),
+                });
+            }
+        }
+    }
+}
+
+fn events_mirror() -> &'static EventsMirror {
+    static MIRROR: std::sync::OnceLock<EventsMirror> = std::sync::OnceLock::new();
+    MIRROR.get_or_init(|| {
+        EventsMirror::new(
+            crate::paths::events_mirror_candidates(),
+            EVENTS_MIRROR_MAX_BYTES,
+        )
+    })
+}
+
+/// World-readable mode (octal `0644`, `rw-r--r--`) so webOS Dev Manager can download the
+/// scrubbed playback log even when its SSH user differs from the jailed app's uid.
+const PLAYBACK_LOG_MODE: u32 = 0o644;
+
+/// Maximum bytes written to a single title's playback log before truncating cleanly.
+const PLAYBACK_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+struct ActivePlayback {
+    session_key: String,
+    path: std::path::PathBuf,
+    started_at: std::time::Instant,
+    bytes_written: u64,
+    truncated: bool,
+    suppressed_key_repeats: u32,
+}
+
+fn is_held_key_repeat(line: &str) -> bool {
+    let Some((_, raw)) = line.split_once("] key type=0x300 raw=") else {
+        return false;
+    };
+    raw.as_bytes().get(32..36) == Some(b"0101")
+}
+
+fn is_redundant_displayed_cb(line: &str) -> bool {
+    (line.starts_with("smp_cb type=49 ") || line.starts_with("smp_cb type=47 "))
+        && line.ends_with(" str=")
+}
+
+struct PlaybackLog {
+    active: std::sync::atomic::AtomicBool,
+    candidates: Vec<std::path::PathBuf>,
+    max_bytes: u64,
+    state: std::sync::Mutex<Option<ActivePlayback>>,
+}
+
+fn is_safe_existing_file(path: &std::path::Path, euid: u32) -> Result<bool, ()> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_file() && meta.uid() == euid {
+                Ok(true)
+            } else {
+                Err(())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
+fn open_readable_log(path: &std::path::Path, truncate: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true)
+        .write(true)
+        .mode(PLAYBACK_LOG_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe playback log sink",
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != PLAYBACK_LOG_MODE {
+        file.set_permissions(std::fs::Permissions::from_mode(PLAYBACK_LOG_MODE))?;
+    }
+    Ok(file)
+}
+
+fn format_playback_record(started_at: std::time::Instant, line: &str) -> String {
+    let ms = started_at.elapsed().as_millis();
+    format!("[+{ms}ms] {line}")
+}
+
+impl PlaybackLog {
+    fn new(candidates: Vec<std::path::PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(false),
+            candidates,
+            max_bytes,
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn flush_key_repeats(st: &mut ActivePlayback, max_bytes: u64) {
+        let count = std::mem::take(&mut st.suppressed_key_repeats);
+        if count > 0 {
+            Self::write_capped(
+                st,
+                max_bytes,
+                &format!("key: suppressed {count} held-key repeats"),
+            );
+        }
+    }
+
+    fn write_capped(st: &mut ActivePlayback, max_bytes: u64, raw_line: &str) {
+        if st.truncated {
+            return;
+        }
+        let formatted = format_playback_record(st.started_at, raw_line);
+        let needed = (formatted.len() as u64).saturating_add(1);
+        if st.bytes_written.saturating_add(needed) > max_bytes {
+            let notice = format_playback_record(
+                st.started_at,
+                &format!("=== playback log truncated at {max_bytes} bytes ==="),
+            );
+            if let Ok(mut f) = open_readable_log(&st.path, false) {
+                let _ = write_log_line(&mut f, &notice);
+            }
+            st.truncated = true;
+            return;
+        }
+        if let Ok(mut f) = open_readable_log(&st.path, false) {
+            if write_log_line(&mut f, &formatted).is_ok() {
+                st.bytes_written = st.bytes_written.saturating_add(needed);
+            }
+        }
+    }
+
+    fn start(&self, session_key: &str, header: &str) -> Option<std::path::PathBuf> {
+        let scrubbed_header = crate::eventlog::scrub::scrub_local(header);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.as_mut() {
+            if st.session_key == session_key {
+                Self::flush_key_repeats(st, self.max_bytes);
+                Self::write_capped(
+                    st,
+                    self.max_bytes,
+                    &format!("=== reload: {scrubbed_header} ==="),
+                );
+                return Some(st.path.clone());
+            }
+        }
+        let euid = unsafe { libc::geteuid() };
+        for cur in &self.candidates {
+            let Some(parent) = cur.parent() else { continue };
+            if !parent.is_dir() {
+                continue;
+            }
+            let prev = crate::paths::playback_log_prev_path(cur);
+            let Ok(cur_exists) = is_safe_existing_file(cur, euid) else { continue };
+            if is_safe_existing_file(&prev, euid).is_err() {
+                continue;
+            }
+            if cur_exists {
+                let _ = std::fs::rename(cur, &prev);
+            }
+            let Ok(mut f) = open_readable_log(cur, true) else { continue };
+            let started_at = std::time::Instant::now();
+            let first = format!("[+0ms] === start: {scrubbed_header} ===");
+            let written = if write_log_line(&mut f, &first).is_ok() {
+                (first.len() as u64).saturating_add(1)
+            } else {
+                continue;
+            };
+            *guard = Some(ActivePlayback {
+                session_key: session_key.to_string(),
+                path: cur.clone(),
+                started_at,
+                bytes_written: written,
+                truncated: false,
+                suppressed_key_repeats: 0,
+            });
+            self.active.store(true, std::sync::atomic::Ordering::Release);
+            return Some(cur.clone());
+        }
+        *guard = None;
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+        None
+    }
+
+    fn mirror(&self, scrubbed_line: &str) {
+        if !self.active.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.as_mut() {
+            if st.truncated {
+                return;
+            }
+            if is_redundant_displayed_cb(scrubbed_line) {
+                return;
+            }
+            if is_held_key_repeat(scrubbed_line) {
+                st.suppressed_key_repeats = st.suppressed_key_repeats.saturating_add(1);
+                return;
+            }
+            Self::flush_key_repeats(st, self.max_bytes);
+            Self::write_capped(st, self.max_bytes, scrubbed_line);
+        }
+    }
+
+    fn end(&self, footer: &str) {
+        if !self.active.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let scrubbed_footer = crate::eventlog::scrub::scrub_local(footer);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut st) = guard.take() {
+            Self::flush_key_repeats(&mut st, self.max_bytes);
+            Self::write_capped(
+                &mut st,
+                self.max_bytes,
+                &format!("=== end: {scrubbed_footer} ==="),
+            );
+        }
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn playback_log() -> &'static PlaybackLog {
+    static LOG: std::sync::OnceLock<PlaybackLog> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        PlaybackLog::new(
+            crate::paths::playback_log_candidates(),
+            PLAYBACK_LOG_MAX_BYTES,
+        )
+    })
+}
+
+/// Begin mirroring [`log`] lines into the per-title playback log (`last-playback.log`), rotating
+/// the previous title's log to `prev-playback.log` when `session_key` changes. Returns the chosen
+/// file path so the caller may note it in the main event log outside the playback-log lock.
+pub fn playback_log_start(session_key: &str, header: &str) -> Option<std::path::PathBuf> {
+    playback_log().start(session_key, header)
+}
+
+/// Close the active per-title playback log after appending a summary footer.
+pub fn playback_log_end(footer: &str) {
+    playback_log().end(footer);
 }
 
 /// The log's credential backstop. These run on the pure function, so they need no filesystem.
@@ -259,5 +600,144 @@ mod private_log_tests {
         write_log_line(&mut sink, "install: id=com.sostk.nativejelly.debug").unwrap();
         assert_eq!(sink.calls, 1);
         assert_eq!(sink.bytes, b"install: id=com.sostk.nativejelly.debug\n");
+    }
+}
+
+#[cfg(test)]
+mod playback_log_tests {
+    use super::PlaybackLog;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nj-pblog-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rotates_on_new_title_keeps_prev_and_preserves_on_reload() {
+        let dir = temp_dir("rotate");
+        let cur = dir.join(crate::paths::PLAYBACK_LOG_NAME);
+        let prev = crate::paths::playback_log_prev_path(&cur);
+        let pbl = PlaybackLog::new(vec![cur.clone()], 64 * 1024);
+
+        // Inactive mirror does not create the file.
+        pbl.mirror("idle line");
+        assert!(!cur.exists());
+
+        assert_eq!(pbl.start("title-1", "hdr-1"), Some(cur.clone()));
+        assert_eq!(
+            std::fs::metadata(&cur).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        pbl.mirror("line-a");
+        // Same session_key (reload) does NOT rotate.
+        assert_eq!(pbl.start("title-1", "reload-hdr"), Some(cur.clone()));
+        assert!(!prev.exists());
+        pbl.mirror("line-b");
+        pbl.end("stopped");
+
+        // New title rotates title-1 to prev-playback.log.
+        assert_eq!(pbl.start("title-2", "hdr-2"), Some(cur.clone()));
+        pbl.mirror("line-c");
+        let prev_text = std::fs::read_to_string(&prev).unwrap();
+        let cur_text = std::fs::read_to_string(&cur).unwrap();
+        assert!(prev_text.contains("hdr-1") && prev_text.contains("line-a"));
+        assert!(prev_text.contains("=== reload: reload-hdr ==="));
+        assert!(prev_text.contains("line-b") && prev_text.contains("=== end: stopped ==="));
+        assert!(cur_text.contains("hdr-2") && cur_text.contains("line-c"));
+        assert!(!cur_text.contains("title-1") && !cur_text.contains("line-a"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enforces_size_cap_and_rejects_symlinks() {
+        let dir = temp_dir("cap-sym");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let bad = dir.join("bad-last-playback.log");
+        symlink(&victim, &bad).unwrap();
+        let good = dir.join("good-last-playback.log");
+
+        let pbl = PlaybackLog::new(vec![bad, good.clone()], 120);
+        assert_eq!(pbl.start("title-1", "hdr"), Some(good.clone()));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        for i in 0..20 {
+            pbl.mirror(&format!("event line number {i} padding padding"));
+        }
+        let text = std::fs::read_to_string(&good).unwrap();
+        assert!(text.contains("=== playback log truncated at 120 bytes ==="), "{text}");
+        assert!(text.len() < 260, "log grew past cap notice: {}", text.len());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn events_mirror_rotates_and_rejects_symlinks() {
+        let dir = temp_dir("evmirror");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let bad = dir.join("bad-events.log");
+        symlink(&victim, &bad).unwrap();
+        let good = dir.join("good-events.log");
+        let prev = crate::paths::events_mirror_prev_path(&good);
+
+        let mirror = super::EventsMirror::new(vec![bad, good.clone()], 40);
+        mirror.append("first line 1234567890");
+        mirror.append("second line 1234567890");
+        mirror.append("third line 1234567890");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::metadata(&good).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let prev_text = std::fs::read_to_string(&prev).unwrap();
+        let cur_text = std::fs::read_to_string(&good).unwrap();
+        assert!(prev_text.contains("second line"), "{prev_text}");
+        assert!(cur_text.contains("third line"), "{cur_text}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn suppresses_held_key_repeats_and_redundant_displayed_callbacks() {
+        let dir = temp_dir("noise");
+        let cur = dir.join(crate::paths::PLAYBACK_LOG_NAME);
+        let pbl = PlaybackLog::new(vec![cur.clone()], 64 * 1024);
+
+        assert_eq!(pbl.start("title-1", "hdr"), Some(cur.clone()));
+        pbl.mirror("[1] key type=0x300 raw=00030000d30e010001000000020000000100b3ff4f0000004f0000400000b3ff");
+        pbl.mirror("[2] key type=0x300 raw=00030000d30e010001000000020000000101b3ff4f0000004f0000400000b3ff");
+        pbl.mirror("[3] key type=0x300 raw=00030000d40e010001000000020000000101b3ff4f0000004f0000400000b3ff");
+        pbl.mirror("smp_cb type=49 num=512 str=");
+        pbl.mirror("sink: displayed=512 (type=49)");
+        pbl.mirror("smp_cb type=47 num=24 str=");
+        pbl.mirror("sink: displayed=24 (type=47)");
+        pbl.mirror("smp_cb type=49 num=512 str=extra");
+        pbl.mirror("[4] key type=0x301 raw=01030000d50e010001000000020000000000b3ff4f0000004f0000400000b3ff");
+        pbl.end("eof");
+
+        let text = std::fs::read_to_string(&cur).unwrap();
+        assert!(text.contains("[1] key type=0x300"), "{text}");
+        assert!(!text.contains("[2] key type=0x300"), "{text}");
+        assert!(!text.contains("[3] key type=0x300"), "{text}");
+        assert!(text.contains("key: suppressed 2 held-key repeats"), "{text}");
+        assert!(!text.contains("smp_cb type=49 num=512 str=\n"), "{text}");
+        assert!(!text.contains("smp_cb type=47 num=24 str=\n"), "{text}");
+        assert!(text.contains("sink: displayed=512 (type=49)"), "{text}");
+        assert!(text.contains("sink: displayed=24 (type=47)"), "{text}");
+        assert!(text.contains("smp_cb type=49 num=512 str=extra"), "{text}");
+        assert!(text.contains("[4] key type=0x301"), "{text}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

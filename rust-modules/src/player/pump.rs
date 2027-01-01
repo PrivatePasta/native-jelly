@@ -103,6 +103,12 @@ pub(super) fn seek_reloads(mode: SeekMode) -> bool {
     mode == SeekMode::Reload
 }
 
+/// Silence budget (ms without demux seek progress) before an in-place seek retries its reopen.
+/// Measured on webOS 7.6.0 against a ~800 ms HTTPS RTT server: single byte-range hops take
+/// ~800 ms and MKV Cues bisect gaps reach ~1.7 s; the old 1200 ms constant falsely retried every
+/// seek and escalated the first seek to a 10.3 s HDR->SDR->HDR reload.
+const SEEK_STUCK_MS: u32 = 3000;
+
 fn take_coalesced() -> u32 {
     TX.seek_reqs.swap(0, Relaxed).saturating_sub(1)
 }
@@ -1451,15 +1457,22 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
     // lost — first RETRY the reopen cheaply (re-interrupt the demuxer + re-arm), and only fall back
     // to a full (slow) reload if the retries also fail.
     // SEEK_STUCK_MS must comfortably exceed a real reopen+av_seek+first-keyframe on 4K HEVC over
-    // PMS (~700ms): the retry closes the demux socket, so a premature watchdog KILLS an open that
-    // was about to succeed and restarts it — at 500ms a rapid tap-burst self-DoS'd into the
-    // reload fallback every time (caught by the seek_rapid harness cases).
+    // a remote HTTPS link (measured on webOS 7.6.0: ~800 ms per byte-range hop and ~1.7 s between
+    // MKV Cues hops, so 1200 ms self-triggered retries on every seek and turned the first seek into
+    // a 10.3 s HDR->SDR->HDR reload). Progress from `SHARED.seek_progress_seq` also resets
+    // `seek_armed_at`, so this bounds *silence* without progress rather than total seek duration.
     // A claim's worker owns `ControlPhase::Applying` and has no vocabulary for a seek reload
     // reaching in and replacing the encoder/engine out from under it (see `claim_in_flight`'s own
     // doc). Skip both this branch and the plain pending-seek branch below while one is in flight —
     // `TX.seek_to_ns` stays exactly where it is and the retranscode/native-audio tail re-checks it
     // once the claim lands (`commit_or_carry_seek`).
-    const SEEK_STUCK_MS: u32 = 1200;
+    if eng.flushed && eng.rebase_pending {
+        let seq = SHARED.seek_progress_seq.load(Relaxed);
+        if seq != eng.seek_progress_seen {
+            eng.seek_progress_seen = seq;
+            eng.seek_armed_at = now;
+        }
+    }
     // ---------- a Segment seek Played but has not reached the panel: reload once at the target.
     // Some webOS 4 sets accept the flush, the new segment and Play while the video sink stays on
     // the old timeline; the watchdog below covers only the reopen before the keyframe anchors.
@@ -1536,6 +1549,7 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             SHARED.seek_to_ns.store(tgt, Release); // re-publish; the demux thread seeks on it
             SHARED.seek_target_ns.store(tgt, Relaxed); // rebase guard keys on the retried target
             eng.seek_armed_at = now;
+            eng.seek_progress_seen = SHARED.seek_progress_seq.load(Relaxed);
             super::log(&format!(
                 "seek: in-place stuck → retry reopen at {}s (#{}) coalesced={}",
                 tgt / 1_000_000_000,
@@ -1685,13 +1699,15 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
         SHARED.seek_target_ns.store(t, Relaxed); // rebase guard: reject stale drifted keyframes
         SHARED.disp_base.store(0, Relaxed);
         super::log(&format!(
-            "seek(in-place): av_seek t={t} coalesced={coalesced}"
+            "seek(in-place): av_seek t={t} mode={:?} coalesced={coalesced}",
+            seek_mode()
         ));
         // zero-base the fed timeline on the first post-seek keyframe (feed_stream), so it
         // presents against the flush-reset clock immediately — no catch-up freeze
         eng.rebase_pending = true;
         eng.rebase_drops = 0;
         eng.seek_armed_at = now; // stuck-watchdog start (see the coalesce/escape above)
+        eng.seek_progress_seen = SHARED.seek_progress_seq.load(Relaxed);
         eng.seek_retries = 0;
         eng.max_fed_video_pts = 0;
         eng.max_fed_audio_pts = 0;
@@ -2516,11 +2532,32 @@ mod native_seek_pump_tests {
         rig.arm(TARGET_NS);
         assert!(crate::player::pause(&mut rig.pa));
         assert!(TX.begin_paused_seek());
-        rig.now += 1300;
+        rig.now += SEEK_STUCK_MS + 100;
         rig.frame();
         assert_eq!(rig.eng().seek_retries, 1, "preview decoding still needs recovery when no keyframe arrives");
         assert!(TX.paused.load(Relaxed), "recovery does not change viewer intent");
         assert!(reloads().is_empty());
+    }
+
+    #[test]
+    fn seek_progress_extends_stuck_watchdog_without_false_retry() {
+        let _serial = nj_base::testlock::serial();
+        let mut rig = Rig::new(None);
+        rig.arm(TARGET_NS);
+        // Simulate two slow HTTPS seek hops spaced below SEEK_STUCK_MS whose sum exceeds it.
+        rig.now += 2_000;
+        SHARED.seek_progress_seq.fetch_add(1, Relaxed);
+        rig.frame();
+        assert_eq!(rig.eng().seek_retries, 0, "seek_cb progress resets silence budget");
+        rig.now += 2_000;
+        SHARED.seek_progress_seq.fetch_add(1, Relaxed);
+        rig.frame();
+        assert_eq!(rig.eng().seek_retries, 0, "total seek time past SEEK_STUCK_MS stays alive with progress");
+        assert!(reloads().is_empty());
+        // Now genuinely stall past SEEK_STUCK_MS with no further progress.
+        rig.now += SEEK_STUCK_MS + 100;
+        rig.frame();
+        assert_eq!(rig.eng().seek_retries, 1, "silence past SEEK_STUCK_MS still retries");
     }
 
     #[test]

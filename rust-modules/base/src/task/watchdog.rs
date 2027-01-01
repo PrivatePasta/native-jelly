@@ -192,6 +192,11 @@ pub fn readback_scope() -> LabelScope {
 pub fn present_scope() -> LabelScope {
     enter_label(const { &BlockingLabel::new(PRESENT_LABEL) })
 }
+/// Named label-only scope for diagnosing native player calls that stall the main thread.
+#[cfg(feature = "threadcheck")]
+pub fn label_scope(label: &'static BlockingLabel) -> LabelScope {
+    enter_label(label)
+}
 
 impl Drop for LabelScope {
     fn drop(&mut self) {

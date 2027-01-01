@@ -1861,6 +1861,53 @@ fn sample_throughput_with_reservation(
     })
 }
 
+/// Fetch an exact finite byte range `[start, end]` (inclusive) using a private reservation so it
+/// never disturbs teardown's active-stream slot. Validates HTTP 206, exact `Content-Range` start
+/// (enforced by `start_range_until`), matching resource total `expected_size`, and exact byte
+/// length before returning.
+pub(crate) fn fetch_tail_range(
+    url: &str,
+    start: i64,
+    end: i64,
+    expected_size: i64,
+    timeout: std::time::Duration,
+    checkpoint: &mut dyn Checkpoint,
+) -> Result<Vec<u8>, OpenErr> {
+    if start < 0 || end < start || expected_size <= 0 || end >= expected_size || !available() {
+        return Err(OpenErr::Local);
+    }
+    let want = usize::try_from(end - start + 1).map_err(|_| OpenErr::Local)?;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or(OpenErr::Local)?;
+    let reservation = OpenReservation::private().ok_or(OpenErr::Local)?;
+    let mut src = CurlSource::open_with_reservation_range_until(
+        url,
+        start,
+        Some(end),
+        reservation,
+        Some(deadline),
+        checkpoint,
+    )?;
+    if src.size() != expected_size {
+        return Err(OpenErr::RangeIgnored);
+    }
+    let mut buf = Vec::with_capacity(want);
+    let mut tmp = [0u8; 64 * 1024];
+    while buf.len() < want {
+        let rem = (want - buf.len()).min(tmp.len());
+        let n = src.read_until(&mut tmp[..rem], Some(deadline), checkpoint);
+        if n == READ_STOPPED {
+            return Err(OpenErr::Aborted);
+        }
+        if n <= 0 {
+            return Err(OpenErr::Local);
+        }
+        buf.extend_from_slice(&tmp[..n as usize]);
+    }
+    Ok(buf)
+}
+
 fn media_url_allowed(url: &str) -> bool {
     let (origin, path) = crate::catalog::origin::split(url);
     crate::http::credential_transport_allowed(&origin, path, &[])

@@ -187,6 +187,7 @@ pub(crate) struct Engine {
     // a genuinely-failed av_seek can't hang the rebase.
     pub rebase_drops: i32,
     pub seek_armed_at: u32, // SDL-ticks when the current in-place seek was armed (stuck watchdog)
+    pub seek_progress_seen: u32, // last `SHARED.seek_progress_seq` observed for this seek
     pub seek_retries: i32,  // cheap reopen-retries attempted before escalating to a full reload
     pub flushed: bool,      // Kodi m_flushed: set on an in-place seek flush; the first
     // post-flush keyframe triggers setTimeToDecode + sendSegmentEvent (the fresh GStreamer
@@ -531,11 +532,19 @@ fn release_off_frame(mt: &MainThread, epoch: u32) -> Option<std::thread::JoinHan
         nj_base::task::spawn("sf-unload", move || {
             #[cfg(feature = "hostsim")]
             let _worker = worker;
-            unsafe { super::raw_sink().unload(&ticket) }
+            log("SMP: calling Unload");
+            let t0 = std::time::Instant::now();
+            unsafe { super::raw_sink().unload(&ticket) };
+            log(&format!("SMP: Unload returned took={}ms", t0.elapsed().as_millis()));
         })
     };
     #[cfg(not(test))]
-    let th = nj_base::task::spawn("sf-unload", move || unsafe { super::raw_sink().unload(&ticket) });
+    let th = nj_base::task::spawn("sf-unload", move || {
+        log("SMP: calling Unload");
+        let t0 = std::time::Instant::now();
+        unsafe { super::raw_sink().unload(&ticket) };
+        log(&format!("SMP: Unload returned took={}ms", t0.elapsed().as_millis()));
+    });
     if th.is_none() {
         log("native lifecycle: no thread for the off-frame Unload; unloading on the main thread");
         unsafe { super::raw_sink().unload(&UnloadTicket::issue(mt)) };
@@ -1811,6 +1820,11 @@ fn start_bufferfeed_inner(
     // `with_window_id`'s anchor is the composed `"appId":"<id>"`, so the placeholder has to be
     // gone by then.
     let payload_c = std::ffi::CString::new(with_window_id(pa.mt(), &with_app_id(payload_str))).unwrap();
+    let layout_known = inplace_layout_known(
+        nj_platform::tv::device::info().major,
+        sink().feed_abi_is_cow(),
+    );
+    let selected_seek_mode = session_seek_mode(layout_known, sink().window_mode(), dev_seek_mode());
     if stream {
         // What the payload ACTUALLY declared, once, in the event log. Not test scaffolding: until
         // this line, the only answer to "what did we tell the television this stream was" lived in
@@ -1821,6 +1835,28 @@ fn start_bufferfeed_inner(
         // sample payloads declare nothing chosen and would be claiming a declaration they never
         // consulted. Carries no URL and no token, and costs one line per playback.
         let dv = crate::route::stream_dovi(ps);
+        if !crate::route::is_preview(ps) {
+            let rk = crate::route::cur_rk(ps);
+            let session_key = if rk.is_empty() { url.as_str() } else { rk.as_str() };
+            let hdr = format!(
+                "v={} flavor={} rk={} video={} audio={} converted={} dts_iec={} truehd={} transcode={} seek_mode={:?} dv=P{}/{}",
+                env!("NJ_VERSION"),
+                nj_base::paths::flavour().unwrap_or("stable"),
+                rk,
+                video_declared,
+                audio_declared,
+                convert_audio as i32,
+                dts_iec as i32,
+                (audio_declared == "AC3 PLUS" && !dts_iec && crate::route::stream_acodec(ps) == "truehd") as i32,
+                crate::route::is_transcoding(ps) as i32,
+                selected_seek_mode,
+                dv.profile,
+                dv.bl_compat,
+            );
+            if let Some(path) = nj_base::eventlog::playback_log_start(session_key, &hdr) {
+                log(&format!("playback-log: {}", path.display()));
+            }
+        }
         log(&format!(
             "load: v={} a={:?} fps={:.3} dv=present:{} P{}/{} el:{} atmos:{} max={}x{}@{}",
             video_declared,
@@ -1989,6 +2025,7 @@ fn start_bufferfeed_inner(
         anchor_at_rebase,
         rebase_drops: 0,
         seek_armed_at: 0,
+        seek_progress_seen: 0,
         seek_retries: 0,
         flushed: false,
         release_after_error: false,
@@ -2027,13 +2064,8 @@ fn start_bufferfeed_inner(
     // about the TV, so it is re-selected here for every session. Placed HERE rather than at the
     // top of this function on purpose: the `engine_is_live` no-op return above must NOT re-select,
     // or a stray PLAY landing mid-session would cancel a downgrade that is still needed.
-    let layout_known = inplace_layout_known(
-        nj_platform::tv::device::info().major,
-        sink().feed_abi_is_cow(),
-    );
-    let mode = session_seek_mode(layout_known, sink().window_mode(), dev_seek_mode());
-    log(&format!("seek mode: {mode:?} (layout_known={layout_known})"));
-    super::set_seek_mode(mode);
+    log(&format!("seek mode: {selected_seek_mode:?} (layout_known={layout_known})"));
+    super::set_seek_mode(selected_seek_mode);
     pa.install(eng);
     native_start.commit();
     clock_start.commit();
@@ -2419,11 +2451,17 @@ fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::Pla
     // measure of how often people scrub. Read before the teardown below zeroes both values, for
     // the same reason `final_report` is.
     if !for_reload {
-        crate::player::report::ended(
-            ps,
-            SHARED.playpos_ns.load(Ordering::Relaxed),
-            SHARED.duration_ns.load(Ordering::Relaxed),
-        );
+        let pos_ns = SHARED.playpos_ns.load(Ordering::Relaxed);
+        let dur_ns = SHARED.duration_ns.load(Ordering::Relaxed);
+        if !crate::route::is_preview(ps) {
+            nj_base::eventlog::playback_log_end(&format!(
+                "pos={}ms dur={}ms presented={}",
+                pos_ns / 1_000_000,
+                dur_ns / 1_000_000,
+                SHARED.seen_frame.load(Ordering::Relaxed) as i32
+            ));
+        }
+        crate::player::report::ended(ps, pos_ns, dur_ns);
     }
     // Read before teardown clears it with the session, like the position below.
     let presented = SHARED.seen_frame.load(Ordering::Relaxed);
@@ -3147,7 +3185,13 @@ pub(crate) fn try_prime(mt: &MainThread, eng: &mut Engine) {
         // Read before Play, so a callback Play delivers synchronously counts toward a Segment
         // seek's landing and one queued during the flush does not.
         let landing_before = segment_landing_facts(eng);
+        #[cfg(feature = "threadcheck")]
+        let _sf_play_watch = nj_base::task::watchdog::label_scope(
+            const { &nj_base::task::BlockingLabel::new("sf_play") },
+        );
         let played = unsafe { sink().play(mt) };
+        #[cfg(feature = "threadcheck")]
+        drop(_sf_play_watch);
         match SHARED.complete_hls_prime_play(play_token, played != 0) {
             HlsPlayCompletion::Accepted { resume_acb } => {
                 if resume_acb {
@@ -3342,8 +3386,12 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
                     // refuses it, and a negative PTS is unparseable by Feed.
                     SHARED.pts_shift.store(0, Ordering::Relaxed);
                     let ms = pts.max(0) / 1_000_000;
+                    let seek_t0 = std::time::Instant::now();
                     let rv = unsafe { sink().seek(mt, ms) };
-                    log(&format!("in-place seek(native): Seek({ms}) rv={rv}"));
+                    log(&format!(
+                        "in-place seek(native): Seek({ms}) rv={rv} took={}ms",
+                        seek_t0.elapsed().as_millis()
+                    ));
                     if rv == 0 {
                         // A refused Seek can leave the pipeline refusing every Feed. Drop the rest
                         // of THIS SESSION's seeks to the reload path and redo THIS one as a
@@ -3501,7 +3549,13 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine) {
         } else {
             false
         };
-        let r = nj_base::diag::spans::span("sfv", || unsafe { sink().feed(mt, data, len as u32, fp, es) });
+        let r = nj_base::diag::spans::span("sfv", || {
+            #[cfg(feature = "threadcheck")]
+            let _w = nj_base::task::watchdog::label_scope(
+                const { &nj_base::task::BlockingLabel::new("sf_feed video") },
+            );
+            unsafe { sink().feed(mt, data, len as u32, fp, es) }
+        });
         if presentation_probe {
             if (r as u8) == b'O' {
                 if !SHARED.commit_native_presentation_probe(eng.native_epoch, |num| {
@@ -3648,7 +3702,13 @@ fn feed_audio_lane(mt: &MainThread, eng: &mut Engine) {
         if slice.spent(fed, starved) {
             break;
         }
-        let r = nj_base::diag::spans::span("sfa", || unsafe { sink().feed(mt, data, len as u32, fp, es) });
+        let r = nj_base::diag::spans::span("sfa", || {
+            #[cfg(feature = "threadcheck")]
+            let _w = nj_base::task::watchdog::label_scope(
+                const { &nj_base::task::BlockingLabel::new("sf_feed audio") },
+            );
+            unsafe { sink().feed(mt, data, len as u32, fp, es) }
+        });
         // Accepted only — see the video lane's note.
         if (r as u8) == b'O' && fp > eng.max_fed_audio_pts {
             eng.max_fed_audio_pts = fp;
@@ -4470,6 +4530,7 @@ mod prime_livelock_tests {
             anchor_at_rebase: false,
             rebase_drops: 0,
             seek_armed_at: 0,
+            seek_progress_seen: 0,
             seek_retries: 0,
             flushed: false,
         release_after_error: false,

@@ -518,6 +518,10 @@ pub(super) fn acb_mirror_playstate_at(mt: &MainThread, stage: shared::Stage, pla
     }
     unsafe {
         if playing {
+            #[cfg(feature = "threadcheck")]
+            let _w = nj_base::task::watchdog::label_scope(
+                const { &nj_base::task::BlockingLabel::new("acb plane_resume") },
+            );
             sink().plane_resume(mt);
         } else {
             sink().plane_pause(mt);
