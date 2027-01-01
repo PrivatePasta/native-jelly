@@ -9,10 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Fork release tag (e.g. v0.13.0-fork.1)'
+        description: 'Fork release tag (e.g. v0.13.0-fork.2)'
         type: string
         required: true
-        default: 'v0.13.0-fork.1'
+        default: 'v0.13.0-fork.2'
       draft:
         description: 'Create as a draft release'
         type: boolean
@@ -190,10 +190,18 @@ jobs:
           cat > release-notes.md <<EOF
           Fork release built from [\`${REPO}\`](https://github.com/${REPO}) on top of upstream [sostk/native-jelly](https://github.com/sostk/native-jelly) v0.13.0. Built as a stable release (\`RELEASE=1 FLAVOR=stable\`) with telemetry disabled.
 
-          ## What's new
+          ## What's new since v0.13.0-fork.1
 
-          - **On-TV DTS / DTS-HD MA conversion to Dolby Digital (AC-3):** On LG webOS TVs that cannot natively decode DTS (or where firmware disables it) and when using TV speakers, the app decodes the DTS core on the TV with bundled FFmpeg and re-encodes it to AC-3 (5.1 at 640 kb/s with 7.1 folded to 5.1, stereo at 256 kb/s, mono at 192 kb/s) instead of transcoding on the Jellyfin server. Native DTS decoding and AV receiver passthrough keep priority when available.
-          - **Persistent poster cache on unrooted Developer Mode TVs:** Uses \`/media/developer/temp/<app-id>-imgcache\` (private \`0700\` directory on writable \`ext4\`) when \`/media/developer\` is not writable (\`0775 root:root\`) and \`/media/internal\` is read-only. Posters survive cold restarts and TV reboots instead of being re-downloaded on every launch.
+          - **Faster library & Detail page loading (Jellyfin API cache + parallel fetches):** Added an in-memory TTL and singleflight request cache (\`/System/Info/Public\`, \`/UserViews\`, \`/LiveTv/Channels\` 403 latch, \`/Items/{id}\`, detail side endpoints, \`/Shows/NextUp\`, and \`/Shows/{id}/Episodes?SeasonId=...\`) with invalidation on watch-state changes, favourites, playback stop/pause, and Detail refresh. Parallelized Detail metadata/extras/segments and TV-show \`NextUp\`/\`Seasons\`/\`Episodes\` + hero-episode stream fetches, and eliminated the redundant \`GET /Items/{season}\` round-trip. Measured on LG 50UQ8040PSB (webOS 7.6.0, ~800 ms HTTPS RTT): cold movie Detail opens dropped from **3.1–3.4 s → 0.87–1.02 s**, cold TV show Detail opens from **4.4–4.7 s → 2.50–2.57 s**, \`/UserViews\` from **9 GETs → 1**.
+          - **Faster first remote MKV scrub (EOF tail prefetch):** Prefetches the final 2 MiB over HTTPS (HTTP 206, range/size validated, cancelable) and serves tail seeks from RAM. Measured on LG 50UQ8040PSB: first scrub dropped from **4.3–4.5 s → 2.45 s** (**−1.9 s**).
+          - **Seek-stuck watchdog fix:** Tracks seek progress across \`seek_cb\`, \`av_seek_frame\`, and the first post-seek video packet, and raises \`SEEK_STUCK_MS\` from 1200 ms to 3000 ms to prevent false seek retries/HDR reloads.
+          - **Dev Mode rotating playback & event logs:** Writes \`last-playback.log\` / \`prev-playback.log\` (4 MB) and mirrors \`events.log\` (2 MB) under \`/media/developer/log/\` (mode \`0644\`, \`O_NOFOLLOW\`, uid check, privacy-erasure aware) with trimmed held-key repeats and redundant empty \`smp_cb\` lines. (Stable release builds still have no \`threadcheck\` hang banner or fatal watchdog.)
+          - **DTS follow-up fixes:** Fails cleanly on coreless DTS rejects, restores receiver caps on receiver loss, and aligns forced limits.
+
+          ## Carried over from v0.13.0-fork.1
+
+          - **On-TV DTS / DTS-HD MA conversion to Dolby Digital (AC-3):** Decodes the DTS core on the TV with bundled FFmpeg and re-encodes it to AC-3 (5.1 at 640 kb/s with 7.1 folded to 5.1, stereo at 256 kb/s, mono at 192 kb/s) when using TV speakers without native DTS support.
+          - **Persistent poster cache on unrooted Developer Mode TVs:** Falls back to \`/media/developer/temp/<app-id>-imgcache\` (private \`0700\` directory on writable \`ext4\`) so posters survive restarts and reboots.
 
           ## Install
 
@@ -215,7 +223,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "${{ inputs.tag }} — On-TV DTS conversion and persistent Dev Mode poster cache"
+          name: "${{ inputs.tag }} — Faster Detail loading, MKV seek prefetch, and Dev Mode logs"
           body_path: release-notes.md
           append_body: false
           draft: ${{ inputs.draft }}
