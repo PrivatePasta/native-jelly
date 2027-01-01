@@ -111,9 +111,18 @@ fn item_guid(id: &str) -> Option<String> {
 pub(crate) fn is_favourite(sid: ServerId, id: &str) -> Option<bool> {
     let guid = item_guid(id)?;
     let session = SignedIn::capture(sid).ok()?;
-    let path = Q::new(format!("/Items/{guid}")).s("userId", &session.user).build();
-    let body = session.send(Method::Get, &path, None).ok()?;
-    let item: BaseItemDto = crate::http::compression::parse(&body).ok()?;
+    let key = super::cache::CacheKey::new(
+        &session.origin(),
+        &session.user,
+        super::cache::Slot::ItemDto,
+        &guid,
+    );
+    let item: BaseItemDto =
+        super::cache::get_or_fetch(key, super::cache::TTL_ITEM, "/Items/{id}", || {
+            let path = Q::new(format!("/Items/{guid}")).s("userId", &session.user).build();
+            let body = session.send(Method::Get, &path, None).ok()?;
+            crate::http::compression::parse(&body).ok()
+        })?;
     Some(item.user_data.is_some_and(|data| data.is_favorite))
 }
 
@@ -123,7 +132,11 @@ pub(crate) fn set(sid: ServerId, id: &str, on: bool) -> bool {
     let Some(guid) = item_guid(id) else { return false };
     let Ok(session) = SignedIn::capture(sid) else { return false };
     let path = Q::new(format!("/UserFavoriteItems/{guid}")).s("userId", &session.user).build();
-    session.send(if on { Method::Post } else { Method::Delete }, &path, None).is_ok()
+    let ok = session.send(if on { Method::Post } else { Method::Delete }, &path, None).is_ok();
+    if ok {
+        super::cache::invalidate_item_dto(&session.origin(), &session.user, &guid);
+    }
+    ok
 }
 
 #[cfg(test)]

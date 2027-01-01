@@ -1644,6 +1644,12 @@ pub(crate) fn refresh_content(
 ) {
     let Some(top) = pages.nav.top_page().filter(|top| detail_refresh_matches(&top.arg, &target)) else { return };
     let instance = top.inst.as_ref().map(|i| i.id);
+    if let (Some(c), Some(guid)) = (
+        crate::catalog::client_for(target.sid),
+        crate::jf::ids::guid_of_key(&target.rk),
+    ) {
+        crate::jf::cache::invalidate_for_refresh(&c.origin().server_url(), &guid);
+    }
     bridge.metadata_run(crate::stores::metadata::MetadataCmd::RequestDetail {
         sid: target.sid,
         rk: target.rk,

@@ -1247,6 +1247,7 @@ impl Jf<'_> {
                 }
                 drop_session(r.session);
                 let reported = self.report("/Sessions/Playing/Stopped", &s, r.time_ms, paused, playlist_item_id, false);
+                self.invalidate_cached_item(&s.item_guid);
                 // After the stop, as the web client does: the report names the stream it closes.
                 if let Some(id) = s.live_stream_id.as_deref() {
                     self.close_live_stream(id);
@@ -1261,6 +1262,9 @@ impl Jf<'_> {
             }
             _ => {
                 let ok = self.report("/Sessions/Playing/Progress", &s, r.time_ms, paused, playlist_item_id, false);
+                if paused {
+                    self.invalidate_cached_item(&s.item_guid);
+                }
                 // The start stamp is this session's and outlives the local copy above.
                 put_session(r.session, s);
                 ok

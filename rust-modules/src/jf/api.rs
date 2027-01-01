@@ -430,8 +430,52 @@ impl<'a> Jf<'a> {
 
     // ---- server ---------------------------------------------------------------------------
 
+    pub(super) fn cache_origin(&self) -> String {
+        self.origin().server_url().to_ascii_lowercase()
+    }
+
+    pub(super) fn invalidate_cached_item(&self, guid: &str) {
+        let uid = self.seat().user_id;
+        if !uid.is_empty() {
+            super::cache::invalidate_watch_state(&self.cache_origin(), &uid, guid);
+        }
+    }
+
+    pub(crate) fn item_dto(&self, uid: &str, guid: &str) -> Option<BaseItemDto> {
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            uid,
+            super::cache::Slot::ItemDto,
+            guid,
+        );
+        super::cache::get_or_fetch(key, super::cache::TTL_ITEM, "/Items/{id}", || {
+            self.get(&Q::new(format!("/Items/{guid}")).s("userId", uid).build())
+        })
+    }
+
+    fn user_views(&self, uid: &str) -> Option<QueryResult<BaseItemDto>> {
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            uid,
+            super::cache::Slot::UserViews,
+            "",
+        );
+        super::cache::get_or_fetch(key, super::cache::TTL_USER_VIEWS, "/UserViews", || {
+            self.get(&Q::new("/UserViews").s("userId", uid).build())
+        })
+    }
+
     pub(crate) fn public_info(&self) -> Option<PublicSystemInfo> {
-        let info: PublicSystemInfo = self.get("/System/Info/Public")?;
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            "",
+            super::cache::Slot::PublicInfo,
+            "",
+        );
+        let info: PublicSystemInfo =
+            super::cache::get_or_fetch(key, super::cache::TTL_PUBLIC_INFO, "/System/Info/Public", || {
+                self.get("/System/Info/Public")
+            })?;
         seat::update(self.c.origin(), |s| {
             s.server_id = info.id.clone();
             s.server_name = info.server_name.clone();
@@ -459,7 +503,7 @@ impl<'a> Jf<'a> {
 
     pub fn sections(&self) -> Option<MediaContainer> {
         let uid = self.user_id()?;
-        let views: QueryResult<BaseItemDto> = self.get(&Q::new("/UserViews").s("userId", &uid).build())?;
+        let views = self.user_views(&uid)?;
         let directory: Vec<LibrarySection> = views.items.iter().filter_map(convert::section).collect();
         Some(MediaContainer { size: directory.len() as i64, directory, ..Default::default() })
     }
@@ -480,7 +524,7 @@ impl<'a> Jf<'a> {
     /// `None`: that request failed.
     fn view(&self, section_guid: &str) -> Option<Option<BaseItemDto>> {
         let uid = self.user_id()?;
-        let views: QueryResult<BaseItemDto> = self.get(&Q::new("/UserViews").s("userId", &uid).build())?;
+        let views = self.user_views(&uid)?;
         Some(views.items.into_iter().find(|v| ids::normalize(&v.id) == section_guid))
     }
 
@@ -642,20 +686,26 @@ impl<'a> Jf<'a> {
         };
         let rows: Vec<LibrarySection> = match directory {
             "genre" => {
-                let f: QueryFilters = self.get(&Q::new("/Items/Filters2")
-                    .s("userId", &self.user_id()?)
-                    .s("ParentId", &section_guid)
-                    .s("IncludeItemTypes", jf_type)
-                    .build())?;
+                let uid = self.user_id()?;
+                let f: QueryFilters = self.get(
+                    &Q::new("/Items/Filters2")
+                        .s("userId", &uid)
+                        .s("ParentId", &section_guid)
+                        .s("IncludeItemTypes", jf_type)
+                        .build(),
+                )?;
                 genre_values(&f)
             }
             "tag" => {
                 // Not `Filters2`: 10.10, 10.11 and 12.0 leave its `Tags` empty.
-                let f: QueryFiltersLegacy = self.get(&Q::new("/Items/Filters")
-                    .s("userId", &self.user_id()?)
-                    .s("ParentId", &section_guid)
-                    .s("IncludeItemTypes", jf_type)
-                    .build())?;
+                let uid = self.user_id()?;
+                let f: QueryFiltersLegacy = self.get(
+                    &Q::new("/Items/Filters")
+                        .s("userId", &uid)
+                        .s("ParentId", &section_guid)
+                        .s("IncludeItemTypes", jf_type)
+                        .build(),
+                )?;
                 tag_values(&f)
             }
             _ => Vec::new(),
@@ -669,18 +719,48 @@ impl<'a> Jf<'a> {
 
     /// The full item, with its markers (MediaSegments) and — for a show — the next episode.
     pub fn metadata(&self, rk: &str) -> Option<Metadata> {
+        self.metadata_inner(rk, true)
+    }
+
+    /// Like [`Self::metadata`], without waiting for `/Shows/NextUp` on a series. The Detail loader
+    /// fetches Next Up in parallel with Seasons once it knows the item is a show.
+    pub(crate) fn metadata_no_next_up(&self, rk: &str) -> Option<Metadata> {
+        self.metadata_inner(rk, false)
+    }
+
+    fn metadata_inner(&self, rk: &str, include_next_up: bool) -> Option<Metadata> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;
-        let it: BaseItemDto = self.get(&Q::new(format!("/Items/{guid}")).s("userId", &uid).build())?;
+        let seg_key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            &uid,
+            super::cache::Slot::MediaSegments,
+            &guid,
+        );
+        // Fetch `/Items/{guid}` and `/MediaSegments/{guid}` in parallel: both only need `guid`,
+        // cutting a full ~800 ms round-trip on every movie and episode page.
+        let (it, segs) = std::thread::scope(|s| {
+            let segs = nj_base::task::beside(s, "detail-segments", || {
+                super::cache::get_or_fetch(
+                    seg_key,
+                    super::cache::TTL_DETAIL_SIDE,
+                    "/MediaSegments/{id}",
+                    || self.get::<QueryResult<MediaSegmentDto>>(&format!("/MediaSegments/{guid}")),
+                )
+            });
+            let it = self.item_dto(&uid, &guid);
+            (it, segs.finish())
+        });
+        let it = it?;
         let mut m = convert::item(&it, 0);
         if matches!(it.kind.as_str(), "Movie" | "Episode" | "Video") {
-            if let Some(segs) = self.get::<QueryResult<MediaSegmentDto>>(&format!("/MediaSegments/{guid}")) {
+            if let Some(segs) = segs {
                 m.marker = convert::markers(&segs.items, m.duration);
             }
         }
-        if it.kind == "Series" {
-            if let Some(next) = self.items(Q::new("/Shows/NextUp").s("SeriesId", &guid).i("Limit", 1)
-                .s("Fields", PLAYABLE_FIELDS).b("EnableResumable", true))
+        if include_next_up && it.kind == "Series" {
+            if let Some(next) = self
+                .series_next_up(&uid, &guid)
                 .and_then(|r| r.items.into_iter().next())
             {
                 m.on_deck = Some(crate::catalog::OnDeckHub { metadata: Some(Box::new(convert::item(&next, 0))) });
@@ -689,13 +769,86 @@ impl<'a> Jf<'a> {
         Some(m)
     }
 
+    fn series_next_up(&self, uid: &str, series_guid: &str) -> Option<QueryResult<BaseItemDto>> {
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            uid,
+            super::cache::Slot::SeriesNextUp,
+            series_guid,
+        );
+        super::cache::get_or_fetch(
+            key,
+            super::cache::TTL_ITEM,
+            "/Shows/NextUp",
+            || {
+                self.items(
+                    Q::new("/Shows/NextUp")
+                        .s("SeriesId", series_guid)
+                        .i("Limit", 1)
+                        .s("Fields", PLAYABLE_FIELDS)
+                        .b("EnableResumable", true),
+                )
+            },
+        )
+    }
+
+    pub(crate) fn show_next_up(&self, rk: &str) -> Option<Metadata> {
+        let guid = self.guid(rk)?;
+        let uid = self.user_id()?;
+        self.series_next_up(&uid, &guid)
+            .and_then(|r| r.items.into_iter().next())
+            .map(|next| convert::item(&next, 0))
+    }
+
     pub fn extras(&self, rk: &str) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;
-        let rows: Vec<BaseItemDto> = self.get(&Q::new(format!("/Items/{guid}/SpecialFeatures")).s("userId", &uid).build())?;
+        let origin = self.cache_origin();
+        let sf_key = super::cache::CacheKey::new(
+            &origin,
+            &uid,
+            super::cache::Slot::SpecialFeatures,
+            &guid,
+        );
+        let lt_key = super::cache::CacheKey::new(
+            &origin,
+            &uid,
+            super::cache::Slot::LocalTrailers,
+            &guid,
+        );
+        let (rows, trailers) = std::thread::scope(|s| {
+            let trailers = nj_base::task::beside(s, "detail-trailers", || {
+                super::cache::get_or_fetch(
+                    lt_key,
+                    super::cache::TTL_DETAIL_SIDE,
+                    "/Items/{id}/LocalTrailers",
+                    || {
+                        self.get::<Vec<BaseItemDto>>(
+                            &Q::new(format!("/Items/{guid}/LocalTrailers"))
+                                .s("userId", &uid)
+                                .build(),
+                        )
+                    },
+                )
+            });
+            let rows = super::cache::get_or_fetch(
+                sf_key,
+                super::cache::TTL_DETAIL_SIDE,
+                "/Items/{id}/SpecialFeatures",
+                || {
+                    self.get::<Vec<BaseItemDto>>(
+                        &Q::new(format!("/Items/{guid}/SpecialFeatures"))
+                            .s("userId", &uid)
+                            .build(),
+                    )
+                },
+            );
+            (rows, trailers.finish())
+        });
+        let rows = rows?;
         let mut items: Vec<Metadata> = rows.iter().map(|i| convert::item(i, 0)).collect();
         // A local trailer is listed separately from special features on Jellyfin.
-        if let Some(trailers) = self.get::<Vec<BaseItemDto>>(&Q::new(format!("/Items/{guid}/LocalTrailers")).s("userId", &uid).build()) {
+        if let Some(trailers) = trailers {
             for t in &trailers {
                 let mut m = convert::item(t, 0);
                 m.kind = "clip".into();
@@ -725,16 +878,75 @@ impl<'a> Jf<'a> {
         Some(convert::container(rows, n, 0))
     }
 
+    fn season_episodes_by_guid(
+        &self,
+        uid: &str,
+        series_guid: &str,
+        season_guid: &str,
+    ) -> Option<MediaContainer> {
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            uid,
+            super::cache::Slot::SeasonEpisodes,
+            &format!("{series_guid}:{season_guid}"),
+        );
+        let r = super::cache::get_or_fetch(
+            key,
+            super::cache::TTL_ITEM,
+            "/Shows/{id}/Episodes",
+            || {
+                self.items(
+                    Q::new(format!("/Shows/{series_guid}/Episodes"))
+                        .s("SeasonId", season_guid)
+                        .s("Fields", PLAYABLE_FIELDS)
+                        .s("ImageTypeLimit", "1")
+                        .s("EnableImageTypes", "Primary,Backdrop,Logo,Thumb"),
+                )
+            },
+        )?;
+        let rows = r.items.iter().map(|i| convert::item(i, 0)).collect();
+        Some(convert::container(rows, r.total_record_count, r.start_index))
+    }
+
+    pub(crate) fn season_episodes(&self, series_rk: &str, season_rk: &str) -> Option<MediaContainer> {
+        let series_guid = self.guid(series_rk)?;
+        let season_guid = self.guid(season_rk)?;
+        let uid = self.user_id()?;
+        self.season_episodes_by_guid(&uid, &series_guid, &season_guid)
+    }
+
     pub fn children(&self, rk: &str) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
         let uid = self.user_id()?;
-        let it: BaseItemDto = self.get(&Q::new(format!("/Items/{guid}")).s("userId", &uid).s("Fields", "ChildCount").build())?;
-        let q = match it.kind.as_str() {
-            "Series" => Q::new(format!("/Shows/{guid}/Seasons")).s("Fields", LIST_FIELDS),
-            "Season" => Q::new(format!("/Shows/{}/Episodes", ids::normalize(it.series_id.as_deref().unwrap_or(""))))
-                .s("SeasonId", &guid).s("Fields", PLAYABLE_FIELDS),
-            _ => Q::new("/Items").s("ParentId", &guid).s("Fields", LIST_FIELDS).s("SortBy", "SortName"),
-        };
+        let it = self.item_dto(&uid, &guid)?;
+        if it.kind == "Series" {
+            let key = super::cache::CacheKey::new(
+                &self.cache_origin(),
+                &uid,
+                super::cache::Slot::SeriesSeasons,
+                &guid,
+            );
+            let r = super::cache::get_or_fetch(
+                key,
+                super::cache::TTL_DETAIL_SIDE,
+                "/Shows/{id}/Seasons",
+                || {
+                    self.items(
+                        Q::new(format!("/Shows/{guid}/Seasons"))
+                            .s("Fields", LIST_FIELDS)
+                            .s("ImageTypeLimit", "1")
+                            .s("EnableImageTypes", "Primary,Backdrop,Logo,Thumb"),
+                    )
+                },
+            )?;
+            let rows = r.items.iter().map(|i| convert::item(i, 0)).collect();
+            return Some(convert::container(rows, r.total_record_count, r.start_index));
+        }
+        if it.kind == "Season" {
+            let series_guid = ids::normalize(it.series_id.as_deref().unwrap_or(""));
+            return self.season_episodes_by_guid(&uid, &series_guid, &guid);
+        }
+        let q = Q::new("/Items").s("ParentId", &guid).s("Fields", LIST_FIELDS).s("SortBy", "SortName");
         self.items_container(q.s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary,Backdrop,Logo,Thumb"), 0)
     }
 
@@ -746,7 +958,28 @@ impl<'a> Jf<'a> {
     /// "More Like This": `/Items/{id}/Similar`.
     pub fn similar_items(&self, rk: &str) -> Option<Vec<BaseItemDto>> {
         let guid = self.guid(rk)?;
-        Some(self.items(Q::new(format!("/Items/{guid}/Similar")).i("Limit", 20).s("Fields", LIST_FIELDS))?.items)
+        let uid = self.user_id()?;
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            &uid,
+            super::cache::Slot::Similar,
+            &guid,
+        );
+        super::cache::get_or_fetch(
+            key,
+            super::cache::TTL_DETAIL_SIDE,
+            "/Items/{id}/Similar",
+            || {
+                Some(
+                    self.items(
+                        Q::new(format!("/Items/{guid}/Similar"))
+                            .i("Limit", 20)
+                            .s("Fields", LIST_FIELDS),
+                    )?
+                    .items,
+                )
+            },
+        )
     }
 
     /// A person's filmography: every movie and series they are credited in, newest first.
@@ -804,12 +1037,20 @@ impl<'a> Jf<'a> {
 
     pub fn scrobble(&self, rk: &str) -> bool {
         let (Some(guid), Some(uid)) = (self.guid(rk), self.user_id()) else { return false };
-        self.ok(&Q::new(format!("/UserPlayedItems/{guid}")).s("userId", &uid).build(), Method::Post, None)
+        let ok = self.ok(&Q::new(format!("/UserPlayedItems/{guid}")).s("userId", &uid).build(), Method::Post, None);
+        if ok {
+            super::cache::invalidate_watch_state(&self.cache_origin(), &uid, &guid);
+        }
+        ok
     }
 
     pub fn unscrobble(&self, rk: &str) -> bool {
         let (Some(guid), Some(uid)) = (self.guid(rk), self.user_id()) else { return false };
-        self.ok(&Q::new(format!("/UserPlayedItems/{guid}")).s("userId", &uid).build(), Method::Delete, None)
+        let ok = self.ok(&Q::new(format!("/UserPlayedItems/{guid}")).s("userId", &uid).build(), Method::Delete, None);
+        if ok {
+            super::cache::invalidate_watch_state(&self.cache_origin(), &uid, &guid);
+        }
+        ok
     }
 
     /// **Remove from Continue Watching.** Jellyfin has no hide flag, and clearing the resume point
@@ -876,16 +1117,28 @@ impl<'a> Jf<'a> {
     /// the user's view order. An empty shelf is dropped, one whose request failed is not.
     pub fn home_shelves(&self, count: i64) -> Option<Vec<JfShelf>> {
         let uid = self.user_id()?;
-        let views: QueryResult<BaseItemDto> = self.get(&Q::new("/UserViews").s("userId", &uid).build())?;
+        let views = self.user_views(&uid)?;
+        let origin = self.cache_origin();
+        let livetv_forbidden = super::cache::livetv_is_forbidden(&origin, &uid);
         // One `/Items/Latest` per library, asked together; the shelves keep the libraries' order.
         let (latest, channels) = std::thread::scope(|s| {
             // The Live TV channels, asked beside the libraries: with what is on now, in the
             // server's channel order. A server without Live TV answers with none (or an error),
-            // and Home simply has no On Now shelf.
+            // and Home simply has no On Now shelf. A 403 is latched per user so Home does not pay
+            // another round-trip on every refresh.
             let channels = nj_base::task::beside(s, "home-livetv", || -> Option<QueryResult<BaseItemDto>> {
-                self.get(&Q::new("/LiveTv/Channels").s("userId", &uid).b("AddCurrentProgram", true)
+                if livetv_forbidden {
+                    return Some(QueryResult::default());
+                }
+                let path = Q::new("/LiveTv/Channels").s("userId", &uid).b("AddCurrentProgram", true)
                     .i("Limit", count).b("EnableUserData", false).s("ImageTypeLimit", "1")
-                    .s("EnableImageTypes", "Primary").build())
+                    .s("EnableImageTypes", "Primary").build();
+                let (st, r) = self.get_status::<QueryResult<BaseItemDto>>(&path);
+                if st == Some(403) {
+                    super::cache::mark_livetv_forbidden(&origin, &uid);
+                    return Some(QueryResult::default());
+                }
+                r
             });
             let asks: Vec<_> = views.items.iter().filter_map(|v| {
                 let sec = convert::section(v)?;
@@ -1064,7 +1317,35 @@ impl<'a> Jf<'a> {
     /// 12 added the route; an older server answers `Missing`.
     pub(crate) fn collections_of(&self, rk: &str) -> CollectionOutcome<QueryResult<BaseItemDto>> {
         let Some(guid) = self.guid(rk) else { return CollectionOutcome::Missing };
-        self.collection_query(Q::new(format!("/Items/{guid}/Collections")).s("Fields", "SortName"))
+        let Some(uid) = self.user_id() else { return CollectionOutcome::Transport };
+        let key = super::cache::CacheKey::new(
+            &self.cache_origin(),
+            &uid,
+            super::cache::Slot::CollectionsOf,
+            &guid,
+        );
+        // Cache `Ok` (`Some`) and `Missing` (`None`); leave `Denied`/`Transport` uncached so a
+        // transient failure retries on the next open.
+        let denied = std::sync::atomic::AtomicBool::new(false);
+        match super::cache::get_or_fetch(
+            key,
+            super::cache::TTL_DETAIL_SIDE,
+            "/Items/{id}/Collections",
+            || match self.collection_query(Q::new(format!("/Items/{guid}/Collections")).s("Fields", "SortName")) {
+                CollectionOutcome::Ok(r) => Some(Some(r)),
+                CollectionOutcome::Missing => Some(None),
+                CollectionOutcome::Denied => {
+                    denied.store(true, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+                CollectionOutcome::Transport => None,
+            },
+        ) {
+            Some(Some(r)) => CollectionOutcome::Ok(r),
+            Some(None) => CollectionOutcome::Missing,
+            None if denied.load(std::sync::atomic::Ordering::Relaxed) => CollectionOutcome::Denied,
+            None => CollectionOutcome::Transport,
+        }
     }
 
     fn collection_query(&self, q: Q) -> CollectionOutcome<QueryResult<BaseItemDto>> {
@@ -1416,6 +1697,7 @@ mod tests {
             include_meta: false }, &[], &|| true).map(|page| page.item_types);
         fail(&[]);
         assert_eq!(grid(), Some("Series"));
+        super::super::cache::clear();
         fail(&["/UserViews"]);
         assert!(jf.library_shelves(section, 12).is_none());
         assert_eq!(grid(), None);

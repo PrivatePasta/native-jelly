@@ -21,6 +21,7 @@ pub mod address;
 mod api;
 pub mod auth;
 pub mod blurhash;
+pub(crate) mod cache;
 pub mod convert;
 mod fonts;
 pub mod ids;

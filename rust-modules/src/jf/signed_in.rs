@@ -45,6 +45,10 @@ impl SignedIn {
         (self.client.instance_gen(), self.generation)
     }
 
+    pub(super) fn origin(&self) -> String {
+        self.client.origin().server_url().to_ascii_lowercase()
+    }
+
     pub(super) fn is_current(&self) -> bool {
         catalog::current_server() == self.client.id()
             && catalog::client_for(self.client.id()).is_some_and(|c| (c.instance_gen(), c.token_gen()) == self.binding())
