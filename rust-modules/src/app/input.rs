@@ -1466,7 +1466,8 @@ pub(crate) fn delete_all_local_data(meta: &mut crate::stores::metadata::Metadata
             .chain(nj_base::paths::telemetry_crashmark_candidates())
             .chain(nj_base::paths::jellyfin_candidates())
             .chain(nj_base::paths::playback_log_all_candidates())
-            .chain(nj_base::paths::events_mirror_all_candidates()),
+            .chain(nj_base::paths::events_mirror_all_candidates())
+            .chain(nj_base::paths::health_log_all_candidates()),
         nj_base::paths::runtime_dir(),
     ));
     meta.run(crate::stores::metadata::MetadataCmd::Clear);

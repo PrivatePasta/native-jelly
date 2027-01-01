@@ -653,6 +653,8 @@ pub fn playback_log_all_candidates() -> Vec<PathBuf> {
 
 pub const EVENTS_MIRROR_NAME: &str = "events.log";
 pub const EVENTS_MIRROR_PREV_NAME: &str = "events.prev.log";
+pub const HEALTH_LOG_NAME: &str = "health.log";
+pub const HEALTH_LOG_PREV_NAME: &str = "health.prev.log";
 
 /// Candidate persistent paths mirroring `nativejelly-events.log` so unrooted Dev Mode users can
 /// read boot, `/PlaybackInfo`, and pre-Load refusal lines in webOS Dev Manager. Empty when
@@ -682,6 +684,40 @@ pub fn events_mirror_all_candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
     for cur in events_mirror_candidates() {
         let prev = events_mirror_prev_path(&cur);
+        v.push(cur);
+        v.push(prev);
+    }
+    v
+}
+
+/// Candidate persistent paths for the low-volume session health log (`lifecycle:`, `SDL_QUIT`,
+/// `mem:`, hangs, and playback boundaries) so Dev Mode users can share a tiny ~15 KB log after a
+/// 2-3 hour title without wading through multi-MB event/playback logs.
+pub fn health_log_candidates() -> Vec<PathBuf> {
+    if ENV_STEERABLE {
+        return Vec::new();
+    }
+    let id = app_id();
+    vec![
+        PathBuf::from(format!("/media/developer/log/{id}-{HEALTH_LOG_NAME}")),
+        PathBuf::from(format!("/media/developer/temp/{id}-{HEALTH_LOG_NAME}")),
+    ]
+}
+
+/// Sibling previous-run file for a `health_log_candidates()` entry.
+pub fn health_log_prev_path(current: &std::path::Path) -> PathBuf {
+    let file = match current.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.replace(HEALTH_LOG_NAME, HEALTH_LOG_PREV_NAME),
+        None => HEALTH_LOG_PREV_NAME.to_string(),
+    };
+    current.with_file_name(file)
+}
+
+/// All candidate current and previous health log paths (for the privacy erasure sweep).
+pub fn health_log_all_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for cur in health_log_candidates() {
+        let prev = health_log_prev_path(&cur);
         v.push(cur);
         v.push(prev);
     }
@@ -817,6 +853,27 @@ mod tests {
         assert_eq!(
             super::events_mirror_prev_path(&c[0]),
             std::path::PathBuf::from(format!("/media/developer/log/{id}-{}", super::EVENTS_MIRROR_PREV_NAME))
+        );
+    }
+
+    #[test]
+    fn health_log_candidates_skip_steerable_and_prefer_log_then_temp() {
+        let c = super::health_log_candidates();
+        if super::ENV_STEERABLE {
+            assert!(c.is_empty(), "steerable builds must not write health log outside runtime_dir: {c:?}");
+            return;
+        }
+        let id = super::app_id();
+        assert_eq!(
+            c,
+            vec![
+                std::path::PathBuf::from(format!("/media/developer/log/{id}-{}", super::HEALTH_LOG_NAME)),
+                std::path::PathBuf::from(format!("/media/developer/temp/{id}-{}", super::HEALTH_LOG_NAME)),
+            ]
+        );
+        assert_eq!(
+            super::health_log_prev_path(&c[0]),
+            std::path::PathBuf::from(format!("/media/developer/log/{id}-{}", super::HEALTH_LOG_PREV_NAME))
         );
     }
 

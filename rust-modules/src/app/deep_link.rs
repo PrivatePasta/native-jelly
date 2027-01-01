@@ -24,7 +24,7 @@
 use super::bridge::{AppHost, Bridge};
 use crate::screens::registry::AppArg;
 use crate::ui::dispatch::Dispatcher;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 
 /// How long a link waits for Home before it is dropped.
@@ -136,6 +136,51 @@ fn lifecycle(payload: &str) -> Lifecycle {
     }
 }
 
+static REGISTER_STATUS: AtomicI32 = AtomicI32::new(-1);
+
+fn register_status_label(code: i32) -> &'static str {
+    match code {
+        -1 => "not-called",
+        0 => "skipped-webos-lt6",
+        1 => "dlopen-failed",
+        2 => "missing-sym-or-appid",
+        3 => "luna-call-failed",
+        4 => "ok",
+        _ => "unknown",
+    }
+}
+
+/// Record the outcome of `main.c`'s `register_lifecycle()` so boot logs it into the Dev Mode
+/// event/health mirrors (regardless of call ordering with `eventlog` initialization).
+#[no_mangle]
+pub extern "C" fn nj_lifecycle_reg_status(code: std::os::raw::c_int) {
+    REGISTER_STATUS.store(code, Ordering::Release);
+}
+
+pub(crate) fn log_register_status() {
+    let code = REGISTER_STATUS.load(Ordering::Acquire);
+    let label = register_status_label(code);
+    if label == "unknown" {
+        nj_base::eventlog::log(&format!("lifecycle: register=unknown({code})"));
+    } else {
+        nj_base::eventlog::log(&format!("lifecycle: register={label}"));
+    }
+}
+
+fn unexpected_event_name(payload: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let ev = v.get("event").and_then(|e| e.as_str())?;
+    if ev.is_empty() || matches!(ev, "relaunch" | "close") {
+        return None;
+    }
+    let clean: String = ev
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(48)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
 /// SAM's `registerApp` subscription, which `main.c` takes over from LG's SDL because SDL drops a
 /// relaunch's `parameters`. Called on libhelpers' thread; returns 2 for `close` (main.c quits).
 #[no_mangle]
@@ -156,7 +201,12 @@ pub extern "C" fn nj_lifecycle(payload: *const std::os::raw::c_char) -> std::os:
             nj_base::eventlog::log("lifecycle: close");
             2
         }
-        Lifecycle::Ignore => 0,
+        Lifecycle::Ignore => {
+            if let Some(ev) = unexpected_event_name(&s) {
+                nj_base::eventlog::log(&format!("lifecycle: event={ev}"));
+            }
+            0
+        }
     }
 }
 
@@ -408,5 +458,23 @@ mod tests {
         assert!(matches!(step_in(&link(true, Some(A), None), 0, true, false, Some(0)), Step::Drop(_)));
         assert!(matches!(step_in(&link(true, Some(U1), Some(A)), 0, true, false, Some(0)), Step::Drop(_)));
         assert_eq!(step_in(&link(true, Some(U1), Some(B)), 0, true, false, Some(0)), Step::Open);
+    }
+
+    #[test]
+    fn register_status_labels_and_unexpected_event_names() {
+        assert_eq!(register_status_label(-1), "not-called");
+        assert_eq!(register_status_label(0), "skipped-webos-lt6");
+        assert_eq!(register_status_label(1), "dlopen-failed");
+        assert_eq!(register_status_label(2), "missing-sym-or-appid");
+        assert_eq!(register_status_label(3), "luna-call-failed");
+        assert_eq!(register_status_label(4), "ok");
+        assert_eq!(register_status_label(99), "unknown");
+        assert_eq!(unexpected_event_name(r#"{"event":"close"}"#), None);
+        assert_eq!(unexpected_event_name(r#"{"event":"relaunch"}"#), None);
+        assert_eq!(unexpected_event_name(r#"{"returnValue":true}"#), None);
+        assert_eq!(
+            unexpected_event_name(r#"{"event":"memoryWarning\nfoo"}"#).as_deref(),
+            Some("memoryWarningfoo")
+        );
     }
 }

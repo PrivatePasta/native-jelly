@@ -775,6 +775,10 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         app.rec.input(super::recorder::enc_lifecycle(et));
     }
     if et == SDL_QUIT {
+        let route = super::words::route_word(&app.route());
+        let pos_s = playpos() / 1_000_000_000;
+        log(&format!("SDL_QUIT received (route={route} pos={pos_s}s)"));
+        log_mem_snapshot("quit");
         app.running = false;
     } else if et == 0x103 || et == 0x104 {
         // WILL/DID ENTER BACKGROUND
@@ -2937,10 +2941,42 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
         }
 }
 
+fn parse_kb_field(text: &str, prefix: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(prefix))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn parse_mem_fields(proc_status: &str, meminfo: &str) -> (u64, u64, u64) {
+    (
+        parse_kb_field(proc_status, "VmRSS:"),
+        parse_kb_field(proc_status, "VmHWM:"),
+        parse_kb_field(meminfo, "MemAvailable:"),
+    )
+}
+
+pub(crate) fn log_mem_snapshot(reason: &str) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let (rss_kb, hwm_kb, avail_kb) = parse_mem_fields(&status, &meminfo);
+    let (tex_n, tex_bytes) = nj_gfx::gfx::tex_ledger::totals();
+    log(&format!(
+        "mem: rss_kb={rss_kb} hwm_kb={hwm_kb} avail_kb={avail_kb} tex={tex_n}/{} reason={reason}",
+        tex_bytes / 1024
+    ));
+}
+
 /// The once/sec heartbeat line and its counters.
 pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
     let rn = fr.rn;
         if loop_tick(&mut app.iters_ct, &mut app.loop_t, &mut app.loop_shown, fr.now) {
+            static MEM_TICK_SECS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if MEM_TICK_SECS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= 60 {
+                MEM_TICK_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
+                log_mem_snapshot("tick");
+            }
             if crate::dev::scenarios::imagecache_stats_armed() {
                 super::adapters::poster::log_cache_stats();
             }
@@ -5833,5 +5869,13 @@ mod video_plane_gate_tests {
             .find("let (_vx, _vy, _vw, _vh) = draw(app, fr);")
             .expect("the loop's draw");
         assert!(call < draw, "the compositor is told before the frame is drawn");
+    }
+
+    #[test]
+    fn parse_mem_fields_extracts_rss_hwm_and_available_kb() {
+        let status = "Name:\tnativejelly\nVmHWM:\t  184320 kB\nVmRSS:\t  163840 kB\n";
+        let meminfo = "MemTotal:\t 1572864 kB\nMemAvailable:\t  412000 kB\n";
+        assert_eq!(super::parse_mem_fields(status, meminfo), (163_840, 184_320, 412_000));
+        assert_eq!(super::parse_mem_fields("", ""), (0, 0, 0));
     }
 }

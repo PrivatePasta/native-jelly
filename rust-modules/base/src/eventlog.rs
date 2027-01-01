@@ -131,6 +131,7 @@ pub fn log(m: &str) {
         let _ = write_log_line(&mut f, &line);
     }
     events_mirror().append(&line);
+    health_log().mirror(&line);
     playback_log().mirror(&line);
 }
 
@@ -231,6 +232,122 @@ fn events_mirror() -> &'static EventsMirror {
             crate::paths::events_mirror_candidates(),
             EVENTS_MIRROR_MAX_BYTES,
         )
+    })
+}
+
+/// Maximum bytes per health log run before rotating into `health.prev.log`.
+const HEALTH_LOG_MAX_BYTES: u64 = 512 * 1024;
+
+struct HealthLogState {
+    path: std::path::PathBuf,
+    bytes_written: u64,
+}
+
+struct HealthLog {
+    candidates: Vec<std::path::PathBuf>,
+    max_bytes: u64,
+    state: std::sync::Mutex<Option<HealthLogState>>,
+}
+
+fn is_health_line(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "install: ",
+        "webos: ",
+        "lifecycle: ",
+        "LIFECYCLE: ",
+        "SDL_QUIT ",
+        "EXIT key:",
+        "root press:",
+        "restart: ",
+        "shutdown: ",
+        "mem: ",
+        "main-thread hang",
+        "=== start:",
+        "=== end:",
+        "ff: demux ended",
+        "SMP: Unload returned",
+        "THREADJOIN scrobble",
+        "native lifecycle: off-frame Unload",
+        "timeline stopped ",
+    ];
+    PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
+impl HealthLog {
+    fn new(candidates: Vec<std::path::PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            candidates,
+            max_bytes,
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn open_fresh(candidates: &[std::path::PathBuf]) -> Option<(std::fs::File, std::path::PathBuf)> {
+        let euid = unsafe { libc::geteuid() };
+        for cur in candidates {
+            let Some(parent) = cur.parent() else { continue };
+            if !parent.is_dir() {
+                continue;
+            }
+            let prev = crate::paths::health_log_prev_path(cur);
+            let Ok(cur_exists) = is_safe_existing_file(cur, euid) else { continue };
+            if is_safe_existing_file(&prev, euid).is_err() {
+                continue;
+            }
+            if cur_exists {
+                let _ = std::fs::rename(cur, &prev);
+            }
+            if let Ok(file) = open_readable_log(cur, true) {
+                return Some((file, cur.clone()));
+            }
+        }
+        None
+    }
+
+    fn mirror(&self, scrubbed_line: &str) {
+        if self.candidates.is_empty() || !is_health_line(scrubbed_line) {
+            return;
+        }
+        let needed = (scrubbed_line.len() as u64).saturating_add(1);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let euid = unsafe { libc::geteuid() };
+        let need_rotate = guard
+            .as_ref()
+            .is_some_and(|st| st.bytes_written.saturating_add(needed) > self.max_bytes);
+        if need_rotate {
+            if let Some(st) = guard.take() {
+                let prev = crate::paths::health_log_prev_path(&st.path);
+                if is_safe_existing_file(&st.path, euid) == Ok(true)
+                    && is_safe_existing_file(&prev, euid).is_ok()
+                {
+                    let _ = std::fs::rename(&st.path, &prev);
+                }
+            }
+        }
+        if let Some(st) = guard.as_mut() {
+            if let Ok(mut f) = open_readable_log(&st.path, false) {
+                if write_log_line(&mut f, scrubbed_line).is_ok() {
+                    st.bytes_written = st.bytes_written.saturating_add(needed);
+                    return;
+                }
+            }
+            *guard = None;
+        }
+        if let Some((mut f, path)) = Self::open_fresh(&self.candidates) {
+            if write_log_line(&mut f, scrubbed_line).is_ok() {
+                *guard = Some(HealthLogState {
+                    path,
+                    bytes_written: needed,
+                });
+            }
+        }
+    }
+}
+
+fn health_log() -> &'static HealthLog {
+    static LOG: std::sync::OnceLock<HealthLog> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        HealthLog::new(crate::paths::health_log_candidates(), HEALTH_LOG_MAX_BYTES)
     })
 }
 
@@ -465,11 +582,15 @@ fn playback_log() -> &'static PlaybackLog {
 /// the previous title's log to `prev-playback.log` when `session_key` changes. Returns the chosen
 /// file path so the caller may note it in the main event log outside the playback-log lock.
 pub fn playback_log_start(session_key: &str, header: &str) -> Option<std::path::PathBuf> {
+    let scrubbed = crate::eventlog::scrub::scrub_local(header);
+    health_log().mirror(&scrubbed);
     playback_log().start(session_key, header)
 }
 
 /// Close the active per-title playback log after appending a summary footer.
 pub fn playback_log_end(footer: &str) {
+    let scrubbed = crate::eventlog::scrub::scrub_local(footer);
+    health_log().mirror(&scrubbed);
     playback_log().end(footer);
 }
 
@@ -737,6 +858,46 @@ mod playback_log_tests {
         assert!(text.contains("sink: displayed=24 (type=47)"), "{text}");
         assert!(text.contains("smp_cb type=49 num=512 str=extra"), "{text}");
         assert!(text.contains("[4] key type=0x301"), "{text}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn health_log_filters_noise_rotates_prior_run_and_rejects_symlinks() {
+        assert!(super::is_health_line("install: id=com.example"));
+        assert!(super::is_health_line("lifecycle: register=ok"));
+        assert!(super::is_health_line("SDL_QUIT received (route=player pos=12s)"));
+        assert!(super::is_health_line("mem: rss_kb=100 hwm_kb=120 avail_kb=500 tex=1/2 reason=tick"));
+        assert!(super::is_health_line("main-thread hang: 301ms in unlabeled"));
+        assert!(super::is_health_line("=== end: pos=100 dur=200 presented=1 ==="));
+        assert!(!super::is_health_line("sink: displayed=100 (type=49)"));
+        assert!(!super::is_health_line("feed v#10 sz=100"));
+        assert!(!super::is_health_line("assperf: window_ms=100"));
+        assert!(!super::is_health_line("loop=60 route=player fps=60"));
+
+        let dir = temp_dir("healthlog");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let bad = dir.join("bad-health.log");
+        symlink(&victim, &bad).unwrap();
+        let good = dir.join("good-health.log");
+        let prev = crate::paths::health_log_prev_path(&good);
+        std::fs::write(&good, b"prior run\n").unwrap();
+
+        let hlog = super::HealthLog::new(vec![bad, good.clone()], 4096);
+        hlog.mirror("sink: displayed=1 (type=49)");
+        hlog.mirror("lifecycle: register=ok");
+        hlog.mirror("mem: rss_kb=10 hwm_kb=10 avail_kb=20 tex=0/0 reason=boot");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::metadata(&good).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "prior run\n");
+        let cur_text = std::fs::read_to_string(&good).unwrap();
+        assert!(!cur_text.contains("sink: displayed="), "{cur_text}");
+        assert!(cur_text.contains("lifecycle: register=ok"), "{cur_text}");
+        assert!(cur_text.contains("mem: rss_kb=10"), "{cur_text}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

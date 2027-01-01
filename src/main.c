@@ -33,6 +33,7 @@ extern int nj_sentry_spool_external(const char *path); /* Sentry daemon's spool-
 extern void nj_launch_params(const char *params);      /* webOS launch params (argv[1]) -> deep link */
 extern void nj_crash_write_image_marker(int fd); /* identify this binary in the append-only log */
 extern int nj_lifecycle(const char *payload);    /* SAM lifecycle message -> 2 on close */
+extern void nj_lifecycle_reg_status(int code);   /* record register_lifecycle() outcome */
 extern int nj_webos_major(void);                 /* webOS major release from nyx, 0 if unknown */
 extern int SDL_PushEvent(void *event);
 
@@ -82,20 +83,26 @@ static bool on_lifecycle(void *sh, void *msg, void *ctx) {
 #define TAKEOVER_MIN_WEBOS 6
 
 static void register_lifecycle(void) {
-    if (nj_webos_major() < TAKEOVER_MIN_WEBOS) return;
+    if (nj_webos_major() < TAKEOVER_MIN_WEBOS) { nj_lifecycle_reg_status(0); return; }
     static HContext ctx = { .callback = on_lifecycle, .multiple = 1 };
     void *h = dlopen("libhelpers.so.2", RTLD_NOW);
-    if (!h) return;
+    if (!h) { nj_lifecycle_reg_status(1); return; }
     int (*call)(const char *, const char *, HContext *) =
         (int (*)(const char *, const char *, HContext *))dlsym(h, "HLunaServiceCall");
     h_message = (const char *(*)(void *))dlsym(h, "HLunaServiceMessage");
     const char *id = getenv("APPID");
-    if (!call || !h_message || !id || strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789.-_") != strlen(id))
+    if (!call || !h_message || !id || strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789.-_") != strlen(id)) {
+        nj_lifecycle_reg_status(2);
         return;
+    }
     char payload[256];
     snprintf(payload, sizeof payload, "{\"id\" : \"%s\"}", id);
-    if (call("luna://com.webos.applicationManager/registerApp", payload, &ctx) == 0)
+    if (call("luna://com.webos.applicationManager/registerApp", payload, &ctx) == 0) {
         setenv("SDL_HINT_WEBOS_REGISTER_APP", "1", 1);
+        nj_lifecycle_reg_status(4);
+    } else {
+        nj_lifecycle_reg_status(3);
+    }
 }
 
 /* Where this INSTALL's runtime files live — `/tmp/nativejelly-events.log` for the app users get,
