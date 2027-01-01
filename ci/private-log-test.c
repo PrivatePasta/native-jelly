@@ -12,6 +12,7 @@ void nj_crash_write_image_marker(int fd) { (void)fd; }
 void nj_crash_install(int event_fd, int crash_fd) { (void)event_fd; (void)crash_fd; }
 void nj_launch_params(const char *params) { (void)params; }
 int nj_lifecycle(const char *payload) { (void)payload; return 0; }
+void nj_lifecycle_reg_status(int code) { (void)code; }
 int nj_webos_major(void) { return 0; }
 int SDL_PushEvent(void *event) { (void)event; return 0; }
 int plx_runtime_path(const char *name, char *out, size_t cap) {
