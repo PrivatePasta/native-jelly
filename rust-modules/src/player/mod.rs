@@ -2247,15 +2247,13 @@ pub(crate) fn vplane_take() -> (u32, u32) {
     )
 }
 
-/// Non-blocking snapshot of buffered subtitle cue count and bitmap bytes (in KiB).
+/// Non-blocking snapshot of buffered image-subtitle cue count and bytes (in KiB).
 pub(crate) fn sub_stats() -> (usize, usize) {
-    let cues = SHARED.sub_cues.try_lock().map(|v| v.len()).unwrap_or(0);
-    let bmp_kb = SHARED
+    SHARED
         .sub_bitmaps
         .try_lock()
-        .map(|v| v.iter().map(|c| c.bytes()).sum::<usize>() / 1024)
-        .unwrap_or(0);
-    (cues, bmp_kb)
+        .map(|v| (v.len(), v.iter().map(|c| c.bytes()).sum::<usize>() / 1024))
+        .unwrap_or((0, 0))
 }
 
 /// Lock-free snapshot of `sf_feed()` reply/ABI counters for memory-leak diagnosis.
