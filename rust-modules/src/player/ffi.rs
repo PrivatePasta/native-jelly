@@ -44,6 +44,7 @@ mod sys {
         pub(super) fn sf_seek_ms(ms: i64) -> c_int;
         pub(super) fn sf_feed(p: *const u8, size: c_uint, pts: i64, es_data: c_int) -> c_char;
         pub(super) fn sf_feed_abi_is_cow() -> c_int;
+        pub(super) fn sf_feed_stats(out: *mut nj_platform::tv::sink::FeedStats);
         pub(super) fn sf_unload();
         pub(super) fn sf_callback_gate_retire() -> c_int;
         pub(super) fn sf_callback_intercepts() -> c_uint;
@@ -136,6 +137,13 @@ impl nj_platform::tv::sink::VideoSink for StarfishSink {
     fn feed_abi_is_cow(&self) -> bool {
         // SAFETY: the C accessor takes no arguments and resolves under pthread_once.
         unsafe { sys::sf_feed_abi_is_cow() != 0 }
+    }
+    #[inline]
+    fn feed_stats(&self) -> nj_platform::tv::sink::FeedStats {
+        let mut out = nj_platform::tv::sink::FeedStats::default();
+        // SAFETY: sf_feed_stats only reads lock-free atomics and writes a valid `out` struct.
+        unsafe { sys::sf_feed_stats(&mut out) };
+        out
     }
     #[inline]
     unsafe fn feed(

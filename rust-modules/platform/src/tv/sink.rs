@@ -73,6 +73,8 @@ pub trait VideoSink: Sync {
     /// True when the library's `Feed` is the pre-C++11 copy-on-write-string build (webOS 3.x).
     /// A memoized read, so it takes no `MainThread`.
     fn feed_abi_is_cow(&self) -> bool;
+    /// Lock-free read of `sf_feed()` reply/ABI counters for memory-leak diagnosis.
+    fn feed_stats(&self) -> FeedStats { FeedStats::default() }
     unsafe fn feed(&self, mt: &MainThread, p: *const u8, size: c_uint, pts: i64, es_data: c_int) -> c_char;
     /// # Safety
     /// May run off the main thread, on the strength of `owner`: the caller holds the only route to
@@ -107,6 +109,20 @@ pub trait VideoSink: Sync {
     unsafe fn plane_unload(&self, mt: &MainThread);
     unsafe fn plane_pause(&self, mt: &MainThread);
     unsafe fn plane_resume(&self, mt: &MainThread);
+}
+
+/// Snapshot of `sf_feed()` reply/ABI counters (mirrors `SfFeedStats` in `src/starfish.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FeedStats {
+    pub calls: u32,
+    pub non_sso: u32,
+    pub reply_bytes: u32,
+    pub reply_max: u32,
+    pub first_len: c_int,
+    /// `0` unresolved, `1` cxx11, `2` cow, `3` none.
+    pub abi: c_int,
+    pub has_dtor: c_int,
 }
 
 /// The installed sink: the only way out of `tv` for the Starfish verbs, and only `player/` may
@@ -173,6 +189,7 @@ pub struct RefusingSink(pub fn() -> &'static dyn VideoSink);
 impl VideoSink for RefusingSink {
     refuse_every_verb!();
     fn feed_abi_is_cow(&self) -> bool { (self.0)().feed_abi_is_cow() }
+    fn feed_stats(&self) -> FeedStats { (self.0)().feed_stats() }
     fn window_mode(&self) -> c_int { (self.0)().window_mode() }
     fn window_id(&self) -> &'static CStr { (self.0)().window_id() }
 }

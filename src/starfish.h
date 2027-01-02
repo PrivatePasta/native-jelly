@@ -28,6 +28,16 @@ int  sf_seek_ms(long long ms);                     /* public StarfishMediaAPIs::
 int  sf_send_segment(void);                        /* Kodi in-place seek: CustomPipeline::sendSegmentEvent; 0 = pipeline not reachable */
 char sf_feed(const unsigned char *p, unsigned size, long long pts, int esData); /* 'O'/'B'/'e' */
 int  sf_feed_abi_is_cow(void);       /* 1 = Feed is the pre-C++11 copy-on-write build (webOS 3.x); resolves Feed on first use */
+typedef struct {
+    unsigned int calls;
+    unsigned int non_sso;
+    unsigned int reply_bytes;
+    unsigned int reply_max;
+    int first_len;
+    int abi;      /* 0=unresolved, 1=cxx11, 2=cow, 3=none */
+    int has_dtor; /* 0/1 */
+} SfFeedStats;
+void sf_feed_stats(SfFeedStats *out); /* lock-free read of sf_feed() reply/ABI counters */
 void sf_unload(void);                /* Unload the pipeline */
 /* After Unload: close native callback admission and wait (without a timeout) for every admitted
  * callbackFunctionHook call. 1 proves this object's ELF interposer was actually crossed. */

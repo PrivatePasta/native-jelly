@@ -2949,22 +2949,73 @@ fn parse_kb_field(text: &str, prefix: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_mem_fields(proc_status: &str, meminfo: &str) -> (u64, u64, u64) {
+fn parse_mem_fields(proc_status: &str, meminfo: &str) -> (u64, u64, u64, u64, u64) {
     (
         parse_kb_field(proc_status, "VmRSS:"),
         parse_kb_field(proc_status, "VmHWM:"),
+        parse_kb_field(proc_status, "VmData:"),
+        parse_kb_field(proc_status, "Threads:"),
         parse_kb_field(meminfo, "MemAvailable:"),
     )
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn read_heap_kb() -> (u64, u64, u64, u64) {
+    #[repr(C)]
+    struct Mallinfo {
+        arena: std::os::raw::c_int,
+        ordblks: std::os::raw::c_int,
+        smblks: std::os::raw::c_int,
+        hblks: std::os::raw::c_int,
+        hblkhd: std::os::raw::c_int,
+        usmblks: std::os::raw::c_int,
+        fsmblks: std::os::raw::c_int,
+        uordblks: std::os::raw::c_int,
+        fordblks: std::os::raw::c_int,
+        keepcost: std::os::raw::c_int,
+    }
+    extern "C" {
+        fn mallinfo() -> Mallinfo;
+    }
+    // SAFETY: glibc mallinfo() takes no arguments and returns its struct by value.
+    let mi = unsafe { mallinfo() };
+    let kb = |v: std::os::raw::c_int| (v.max(0) as u64) / 1024;
+    (kb(mi.uordblks), kb(mi.fordblks), kb(mi.hblkhd), kb(mi.arena))
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn read_heap_kb() -> (u64, u64, u64, u64) {
+    (0, 0, 0, 0)
+}
+
 pub(crate) fn log_mem_snapshot(reason: &str) {
+    static FEED_ABI_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let (rss_kb, hwm_kb, avail_kb) = parse_mem_fields(&status, &meminfo);
+    let (rss_kb, hwm_kb, data_kb, thr, avail_kb) = parse_mem_fields(&status, &meminfo);
     let (tex_n, tex_bytes) = nj_gfx::gfx::tex_ledger::totals();
+    let (sub_cues, sub_bmp_kb) = crate::player::sub_stats();
+    let (uord_kb, ford_kb, hblk_kb, arena_kb) = read_heap_kb();
+    let fs = crate::player::feed_stats();
+    if fs.abi != 0 && !FEED_ABI_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let abi = match fs.abi {
+            1 => "cxx11",
+            2 => "cow",
+            3 => "none",
+            _ => "unknown",
+        };
+        log(&format!(
+            "feed abi: {abi} dtor={} first_reply_len={}",
+            fs.has_dtor, fs.first_len
+        ));
+    }
     log(&format!(
-        "mem: rss_kb={rss_kb} hwm_kb={hwm_kb} avail_kb={avail_kb} tex={tex_n}/{} reason={reason}",
-        tex_bytes / 1024
+        "mem: rss_kb={rss_kb} hwm_kb={hwm_kb} data_kb={data_kb} avail_kb={avail_kb} thr={thr} tex={tex_n}/{} sub={sub_cues}/{sub_bmp_kb} heap={uord_kb}/{ford_kb}/{hblk_kb}/{arena_kb} feed={}/{}/{}/{} reason={reason}",
+        tex_bytes / 1024,
+        fs.calls,
+        fs.non_sso,
+        fs.reply_bytes,
+        fs.reply_max
     ));
 }
 
@@ -5873,9 +5924,12 @@ mod video_plane_gate_tests {
 
     #[test]
     fn parse_mem_fields_extracts_rss_hwm_and_available_kb() {
-        let status = "Name:\tnativejelly\nVmHWM:\t  184320 kB\nVmRSS:\t  163840 kB\n";
+        let status = "Name:\tnativejelly\nVmHWM:\t  184320 kB\nVmRSS:\t  163840 kB\nVmData:\t   92160 kB\nThreads:\t12\n";
         let meminfo = "MemTotal:\t 1572864 kB\nMemAvailable:\t  412000 kB\n";
-        assert_eq!(super::parse_mem_fields(status, meminfo), (163_840, 184_320, 412_000));
-        assert_eq!(super::parse_mem_fields("", ""), (0, 0, 0));
+        assert_eq!(
+            super::parse_mem_fields(status, meminfo),
+            (163_840, 184_320, 92_160, 12, 412_000)
+        );
+        assert_eq!(super::parse_mem_fields("", ""), (0, 0, 0, 0, 0));
     }
 }

@@ -2247,6 +2247,22 @@ pub(crate) fn vplane_take() -> (u32, u32) {
     )
 }
 
+/// Non-blocking snapshot of buffered subtitle cue count and bitmap bytes (in KiB).
+pub(crate) fn sub_stats() -> (usize, usize) {
+    let cues = SHARED.sub_cues.try_lock().map(|v| v.len()).unwrap_or(0);
+    let bmp_kb = SHARED
+        .sub_bitmaps
+        .try_lock()
+        .map(|v| v.iter().map(|c| c.bytes()).sum::<usize>() / 1024)
+        .unwrap_or(0);
+    (cues, bmp_kb)
+}
+
+/// Lock-free snapshot of `sf_feed()` reply/ABI counters for memory-leak diagnosis.
+pub(crate) fn feed_stats() -> nj_platform::tv::sink::FeedStats {
+    sink().feed_stats()
+}
+
 /// pipeline event on the LIBRARY thread. type 0 = `PF_EVENT_TYPE_FRAMEREADY` (num = fed pts).
 ///
 /// **`FRAMEREADY` is NOT one callback per decoded frame on this firmware, and reading it that way

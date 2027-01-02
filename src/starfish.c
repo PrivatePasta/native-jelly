@@ -214,6 +214,12 @@ static CowStringDtorFn g_feed_reply_dtor;
 /* Set when the COW name is the one that resolved. Kept apart from g_feed_reply_dtor because that
  * can be NULL on a COW library (`_ZNSsD1Ev` missing), and the ABI is then still COW. */
 static int g_feed_cow;
+static int g_feed_abi_state;
+static unsigned int g_feed_calls;
+static unsigned int g_feed_non_sso;
+static unsigned int g_feed_reply_bytes;
+static unsigned int g_feed_reply_max;
+static int g_feed_first_len = -1;
 static pthread_once_t g_feed_once = PTHREAD_ONCE_INIT;
 static void sf_resolve_feed_once(void) {
     g_feed = (SMP_FeedFn)dlsym(RTLD_DEFAULT, "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc");
@@ -224,6 +230,7 @@ static void sf_resolve_feed_once(void) {
             g_feed_reply_dtor = (CowStringDtorFn)dlsym(RTLD_DEFAULT, "_ZNSsD1Ev");
         }
     }
+    __atomic_store_n(&g_feed_abi_state, !g_feed ? 3 : g_feed_cow ? 2 : 1, __ATOMIC_RELEASE);
     if (elogf) {
         /* cow with dtor=(nil) means every Feed reply leaks its string rep. */
         fprintf(elogf, "feed abi: %s fn=%p dtor=%p\n",
@@ -734,6 +741,19 @@ char sf_feed(const unsigned char *p, unsigned size, long long pts, int esData) {
     memset(ret, 0, sizeof ret);
     g_feed(ret, object, j);
     char *s = *(char **)ret;             /* std::string _M_p at offset 0 */
+    __atomic_add_fetch(&g_feed_calls, 1u, __ATOMIC_RELAXED);
+    if (s) {
+        unsigned int ulen = (unsigned int)strlen(s);
+        __atomic_add_fetch(&g_feed_reply_bytes, ulen, __ATOMIC_RELAXED);
+        if (ulen > 15u) __atomic_add_fetch(&g_feed_non_sso, 1u, __ATOMIC_RELAXED);
+        int expected = -1;
+        __atomic_compare_exchange_n(&g_feed_first_len, &expected, (int)ulen, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        unsigned int cur_max = __atomic_load_n(&g_feed_reply_max, __ATOMIC_RELAXED);
+        while (ulen > cur_max &&
+               !__atomic_compare_exchange_n(&g_feed_reply_max, &cur_max, ulen, 0,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
     static int logged = 0;
     if (elogf && logged < 3) { logged++;
         fprintf(elogf, "feed reply=\"%s\"\n", s ? s : "(null)"); fflush(elogf); }
@@ -749,6 +769,17 @@ char sf_feed(const unsigned char *p, unsigned size, long long pts, int esData) {
 int sf_feed_abi_is_cow(void) {
     pthread_once(&g_feed_once, sf_resolve_feed_once);
     return g_feed_cow;
+}
+
+void sf_feed_stats(SfFeedStats *out) {
+    if (!out) return;
+    out->calls = __atomic_load_n(&g_feed_calls, __ATOMIC_RELAXED);
+    out->non_sso = __atomic_load_n(&g_feed_non_sso, __ATOMIC_RELAXED);
+    out->reply_bytes = __atomic_load_n(&g_feed_reply_bytes, __ATOMIC_RELAXED);
+    out->reply_max = __atomic_load_n(&g_feed_reply_max, __ATOMIC_RELAXED);
+    out->first_len = __atomic_load_n(&g_feed_first_len, __ATOMIC_RELAXED);
+    out->abi = __atomic_load_n(&g_feed_abi_state, __ATOMIC_ACQUIRE);
+    out->has_dtor = (out->abi != 0 && g_feed_reply_dtor) ? 1 : 0;
 }
 
 /* ---- ACB verbs (the 3-arg taskId ABI is hidden) ----

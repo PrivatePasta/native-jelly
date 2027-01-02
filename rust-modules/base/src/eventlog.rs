@@ -261,6 +261,7 @@ fn is_health_line(line: &str) -> bool {
         "restart: ",
         "shutdown: ",
         "mem: ",
+        "feed abi:",
         "main-thread hang",
         "=== start:",
         "=== end:",
@@ -868,6 +869,7 @@ mod playback_log_tests {
         assert!(super::is_health_line("lifecycle: register=ok"));
         assert!(super::is_health_line("SDL_QUIT received (route=player pos=12s)"));
         assert!(super::is_health_line("mem: rss_kb=100 hwm_kb=120 avail_kb=500 tex=1/2 reason=tick"));
+        assert!(super::is_health_line("feed abi: cxx11 dtor=0 first_reply_len=21"));
         assert!(super::is_health_line("main-thread hang: 301ms in unlabeled"));
         assert!(super::is_health_line("=== end: pos=100 dur=200 presented=1 ==="));
         assert!(!super::is_health_line("sink: displayed=100 (type=49)"));
